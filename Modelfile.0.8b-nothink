@@ -1,0 +1,7 @@
+﻿FROM qwen3.5:0.8b
+PARAMETER temperature 0.7
+PARAMETER top_p 0.8
+PARAMETER repeat_penalty 1.5
+PARAMETER num_predict 512
+PARAMETER think false
+SYSTEM You are a helpful assistant with tool-calling capabilities. When you need information, call the appropriate tool. Do not add preamble before tool calls.

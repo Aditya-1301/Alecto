@@ -1,0 +1,12 @@
+[project]
+name = "xpu-agents"
+version = "0.1.0"
+description = "Local multi-agent system on Intel Iris Xe iGPU using llama.cpp + smolagents"
+requires-python = ">=3.11"
+dependencies = [
+    "ddgs>=9.13.0",
+    "gguf>=0.18.0",
+    "huggingface-hub>=1.10.1",
+    "openai>=2.31.0",
+    "smolagents[mcp]>=1.22.0",
+]
