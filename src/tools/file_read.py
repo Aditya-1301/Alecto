@@ -1,13 +1,16 @@
 """File read tool with path sandboxing."""
 
 import os
+from pathlib import Path
 
 from smolagents import Tool
 
-# Only allow reading from these directories
+# Derive allowed roots from the project directory (portable)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 ALLOWED_ROOTS = [
-    os.path.normpath(r"d:\XPU_Agents\data"),
-    os.path.normpath(r"d:\XPU_Agents\src"),
+    os.path.normpath(_PROJECT_ROOT / "data"),
+    os.path.normpath(_PROJECT_ROOT / "src"),
+    os.path.normpath(_PROJECT_ROOT / "sandbox"),
 ]
 
 MAX_READ_BYTES = 50_000

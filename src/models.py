@@ -2,22 +2,39 @@
 
 Connects to Ollama via its native API with thinking disabled.
 Falls back to llama.cpp server if XPUAGENTS_BACKEND=llamacpp.
+
+Supported model families:
+  - Qwen3.5 (0.8B, 2B, 4B) — XML tool calling to avoid <think> grammar crash
+  - LFM2.5 (1.2B) — native grammar-constrained JSON tool calling (no <think> issue)
 """
 
 import json
 import os
+import time
 
 import requests
 from smolagents import OpenAIServerModel, Tool
 from smolagents.models import ChatMessage, MessageRole, TokenUsage, get_tool_json_schema
 
-# Official Qwen3.5 recommended sampling for non-thinking tool-calling
-TOOL_CALLING_PARAMS = {
+# ── Model-family sampling defaults ────────────────────────────────────────────
+# Qwen3.5: official recommended non-thinking tool-calling params
+QWEN_TOOL_PARAMS = {
     "temperature": 0.7,
     "top_p": 0.8,
     "presence_penalty": 1.5,
-    "max_tokens": 512,
+    "max_tokens": 1024,  # Per-step cap (server context is 65536)
 }
+
+# LFM2.5: official recommended generation params (low temp for precision)
+LFM_TOOL_PARAMS = {
+    "temperature": 0.1,
+    "top_k": 50,
+    "repetition_penalty": 1.05,
+    "max_tokens": 1024,
+}
+
+# Backward-compat alias — callers that import TOOL_CALLING_PARAMS still work
+TOOL_CALLING_PARAMS = QWEN_TOOL_PARAMS
 
 # Sampling for reasoning tasks (non-thinking)
 REASONING_PARAMS = {
@@ -31,17 +48,28 @@ OLLAMA_BASE = "http://localhost:11434"
 LLAMA_CPP_BASE = "http://localhost:8080/v1"
 
 # Available Ollama model IDs.
-# 4b is excluded: pure-CPU inference is too slow (~1-3 tok/s).
-# Use XPUAGENTS_BACKEND=llamacpp with HuggingFace GGUFs for proper SYCL performance:
-#   0.8B → ~9 tok/s,  2B → ~5 tok/s,  4B → ~2 tok/s on Iris Xe (all layers on GPU)
-#   GGUFs: lmstudio-community/{0.8B,2B,4B}-Q4_K_M in models/hf/ (no patching needed)
 OLLAMA_MODELS = {
+    "qwen-2b": "qwen3.5:2b",
+    "qwen-0.8b": "qwen3.5:0.8b",
+    "lfm-1.2b": "lfm2.5-thinking:1.2b",
+    # Legacy aliases
     "2b": "qwen3.5:2b",
     "0.8b": "qwen3.5:0.8b",
 }
 
-# Default model size for the agent pipeline
+# Default model for the primary agent pipeline (2B for best quality)
 DEFAULT_MODEL_SIZE = "2b"
+
+# ── Model family detection ────────────────────────────────────────────────────
+def _detect_family(model_id: str) -> str:
+    """Detect model family from model ID or GGUF filename.
+
+    Returns 'lfm2' or 'qwen3' (default).
+    """
+    lower = model_id.lower()
+    if "lfm" in lower:
+        return "lfm2"
+    return "qwen3"
 
 
 class OllamaModel(OpenAIServerModel):
@@ -54,6 +82,8 @@ class OllamaModel(OpenAIServerModel):
 
     def __init__(self, model_id: str, ollama_base: str = OLLAMA_BASE, **kwargs):
         self.ollama_base = ollama_base.rstrip("/")
+        # Accumulated per-call timing metrics (one dict per generate() call)
+        self._call_metrics: list[dict] = []
         # Initialize parent with /v1 for any fallback, but we won't use it
         super().__init__(
             model_id=model_id,
@@ -108,7 +138,7 @@ class OllamaModel(OpenAIServerModel):
                 "temperature": completion_kwargs.get("temperature", 0.7),
                 "top_p": completion_kwargs.get("top_p", 0.8),
                 "repeat_penalty": completion_kwargs.get("presence_penalty", 1.5),
-                "num_predict": completion_kwargs.get("max_tokens", 512),
+                "num_predict": completion_kwargs.get("max_tokens", 1024),
             },
         }
         if "tools" in completion_kwargs:
@@ -147,9 +177,20 @@ class OllamaModel(OpenAIServerModel):
                     },
                 })
 
-        # Build a ChatMessage
+        # Build a ChatMessage and record call-level timing metrics.
+        # Ollama returns all durations in nanoseconds.
         prompt_tokens = data.get("prompt_eval_count", 0) or 0
         completion_tokens = data.get("eval_count", 0) or 0
+        eval_dur_ns = data.get("eval_duration", 0) or 0
+        prompt_eval_dur_ns = data.get("prompt_eval_duration", 0) or 0
+        total_dur_ns = data.get("total_duration", 0) or 0
+        self._call_metrics.append({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "decode_tps": completion_tokens / (eval_dur_ns / 1e9) if eval_dur_ns else 0.0,
+            "prefill_tps": prompt_tokens / (prompt_eval_dur_ns / 1e9) if prompt_eval_dur_ns else 0.0,
+            "total_duration_s": total_dur_ns / 1e9,
+        })
 
         return ChatMessage.from_dict(
             {"role": role, "content": content, "tool_calls": tool_calls},
@@ -160,50 +201,466 @@ class OllamaModel(OpenAIServerModel):
             ),
         )
 
+    def get_run_metrics(self) -> dict:
+        """Return aggregated metrics across all generate() calls since instantiation."""
+        if not self._call_metrics:
+            return {}
+        total_prompt = sum(m["prompt_tokens"] for m in self._call_metrics)
+        total_completion = sum(m["completion_tokens"] for m in self._call_metrics)
+        total_wall_s = sum(m["total_duration_s"] for m in self._call_metrics)
+        # Weighted-average decode tok/s (weight = completion tokens per call)
+        w_decode = sum(m["completion_tokens"] for m in self._call_metrics if m["decode_tps"])
+        avg_decode = (
+            sum(m["decode_tps"] * m["completion_tokens"] for m in self._call_metrics if m["decode_tps"]) / w_decode
+            if w_decode else 0.0
+        )
+        # Weighted-average prefill tok/s (weight = prompt tokens per call)
+        w_prefill = sum(m["prompt_tokens"] for m in self._call_metrics if m["prefill_tps"])
+        avg_prefill = (
+            sum(m["prefill_tps"] * m["prompt_tokens"] for m in self._call_metrics if m["prefill_tps"]) / w_prefill
+            if w_prefill else 0.0
+        )
+        return {
+            "calls": len(self._call_metrics),
+            "prompt_tokens": total_prompt,
+            "completion_tokens": total_completion,
+            "decode_tps": avg_decode,
+            "prefill_tps": avg_prefill,
+            "total_duration_s": total_wall_s,
+            "thinking": "off (think=false)",
+            "thinking_tokens": 0,
+        }
+
+
+class LlamaCppModel(OpenAIServerModel):
+    """llama.cpp model with model-family-aware tool calling.
+
+    Qwen3.5: The embedded Jinja template ALWAYS emits '<think>\\n\\n</think>' as
+    the first assistant token (even when thinking is disabled), which crashes
+    llama.cpp's JSON grammar sampler whenever tools is present in the request body.
+    Fix: bypass grammar enforcement → inject tool descriptions as a system message
+    and parse <tool_call> XML from output.
+
+    LFM2.5: No <think> prefix issue. We pass tools directly in the request body,
+    which activates llama.cpp's grammar-constrained JSON tool calling. This forces
+    the model to produce valid JSON tool calls — significantly more reliable than
+    unconstrained generation.
+    """
+
+    # Exact system-message format produced by the Qwen3.5 Jinja template when tools are present
+    _TOOL_HEADER = (
+        "# Tools\n\n"
+        "You have access to the following functions:\n\n"
+        "<tools>"
+    )
+    _TOOL_FOOTER = (
+        "\n</tools>\n\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> "
+        "block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE "
+        "the function call, but NOT after.\n"
+        "- If there is no function call available, answer the question like normal with your "
+        "current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>"
+    )
+
+    def __init__(self, model_id: str, llamacpp_base: str = LLAMA_CPP_BASE, **kwargs):
+        # Strip trailing /v1 so we can build paths cleanly
+        self.llamacpp_base = llamacpp_base.rstrip("/")
+        if self.llamacpp_base.endswith("/v1"):
+            self.llamacpp_base = self.llamacpp_base[:-3]
+        self._call_metrics: list[dict] = []
+        self._family = _detect_family(model_id)
+        super().__init__(
+            model_id=model_id,
+            api_base=f"{self.llamacpp_base}/v1",
+            api_key="not-needed",
+            **kwargs,
+        )
+
+    @classmethod
+    def _build_tool_system(cls, tools: list) -> str:
+        """Build the tool-calling system message matching the Qwen3.5 Jinja template."""
+        tools_json = "\n".join(
+            json.dumps(get_tool_json_schema(t), ensure_ascii=False) for t in tools
+        )
+        return cls._TOOL_HEADER + "\n" + tools_json + cls._TOOL_FOOTER
+
+    @staticmethod
+    def _parse_xml_tool_calls(content: str) -> tuple:
+        """Extract <tool_call>...</tool_call> blocks from model output.
+
+        Returns (tool_calls_list_or_None, remaining_text).
+        Also strips <think>...</think> blocks from the output.
+        """
+        import re
+        # Strip <think>...</think> blocks (always present; may be empty)
+        clean = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL).strip()
+
+        tool_calls = []
+        tc_re = re.compile(
+            r"<tool_call>\s*"
+            r"<function=([^\n>]+)>"
+            r"(.*?)"
+            r"</function>\s*"
+            r"</tool_call>",
+            re.DOTALL,
+        )
+        pm_re = re.compile(
+            r"<parameter=([^\n>]+)>\s*(.*?)\s*</parameter>",
+            re.DOTALL,
+        )
+        for tc_m in tc_re.finditer(clean):
+            fn_name = tc_m.group(1).strip()
+            args = {
+                pm.group(1).strip(): pm.group(2).strip()
+                for pm in pm_re.finditer(tc_m.group(2))
+            }
+            tool_calls.append({
+                "id": f"call_{len(tool_calls)}",
+                "type": "function",
+                "function": {"name": fn_name, "arguments": json.dumps(args)},
+            })
+        remaining = tc_re.sub("", clean).strip()
+        return (tool_calls or None), remaining
+
+    @staticmethod
+    def _flatten_content(msg: dict) -> dict:
+        """Flatten OpenAI multi-part content arrays to plain strings."""
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = [
+                p.get("text", "") if isinstance(p, dict) and p.get("type") == "text" else str(p)
+                for p in content
+            ]
+            return {**msg, "content": "\n".join(parts)}
+        return msg
+
+    @staticmethod
+    def _fix_tool_call_args(msg: dict) -> dict:
+        """Convert tool_calls.arguments from JSON string to dict.
+
+        The Qwen3.5 Jinja template uses '{% for k, v in tc.arguments|items %}',
+        which requires arguments to be a dict, not a JSON string.
+        """
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            new_tcs = []
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function", {})
+                args = fn.get("arguments", "{}")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (json.JSONDecodeError, ValueError):
+                        args = {}
+                new_tcs.append({**tc, "function": {**fn, "arguments": args}})
+            return {**msg, "tool_calls": new_tcs}
+        return msg
+
+    def generate(
+        self,
+        messages,
+        stop_sequences=None,
+        response_format=None,
+        tools_to_call_from=None,
+        **kwargs,
+    ) -> ChatMessage:
+        if self._family == "lfm2":
+            return self._generate_native(messages, stop_sequences, response_format,
+                                         tools_to_call_from, **kwargs)
+        return self._generate_qwen_xml(messages, stop_sequences, response_format,
+                                       tools_to_call_from, **kwargs)
+
+    # ── LFM2.5: native grammar-constrained JSON tool calling ─────────────
+    def _generate_native(
+        self, messages, stop_sequences, response_format, tools_to_call_from, **kwargs,
+    ) -> ChatMessage:
+        """LFM2.5 path — pass tools in the body so llama.cpp activates grammar
+        constraints. No <think> prefix crash to worry about."""
+        completion_kwargs = self._prepare_completion_kwargs(
+            messages=messages,
+            stop_sequences=stop_sequences,
+            response_format=response_format,
+            tools_to_call_from=tools_to_call_from,
+            model=self.model_id,
+            custom_role_conversions=self.custom_role_conversions,
+            convert_images_to_image_urls=True,
+            **kwargs,
+        )
+
+        flat_messages = [
+            self._flatten_content(m) for m in completion_kwargs["messages"]
+        ]
+
+        body: dict = {
+            "model": completion_kwargs.get("model", self.model_id),
+            "messages": flat_messages,
+            "stream": False,
+        }
+        # Pass tools through → activates grammar-constrained generation
+        if "tools" in completion_kwargs:
+            body["tools"] = completion_kwargs["tools"]
+        if "tool_choice" in completion_kwargs:
+            body["tool_choice"] = completion_kwargs["tool_choice"]
+        for k in ("temperature", "top_p", "top_k", "repetition_penalty",
+                   "presence_penalty", "max_tokens", "stop"):
+            if k in completion_kwargs:
+                body[k] = completion_kwargs[k]
+
+        data = self._post_with_retry(body)
+
+        choice = data.get("choices", [{}])[0]
+        msg = choice.get("message", {})
+        content = msg.get("content", "") or None
+        # llama.cpp returns tool_calls in standard OpenAI format when grammar is active
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            for i, tc in enumerate(tool_calls):
+                if "id" not in tc:
+                    tc["id"] = f"call_{i}"
+                if "type" not in tc:
+                    tc["type"] = "function"
+                fn = tc.get("function", {})
+                args = fn.get("arguments", "{}")
+                if isinstance(args, dict):
+                    fn["arguments"] = json.dumps(args)
+
+        usage = data.get("usage", {})
+        prompt_tokens = usage.get("prompt_tokens", 0) or 0
+        completion_tokens = usage.get("completion_tokens", 0) or 0
+        wall_s = time.monotonic() - self._wall_start
+        self._call_metrics.append({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "wall_s": wall_s,
+        })
+        return ChatMessage.from_dict(
+            {"role": msg.get("role", "assistant"), "content": content,
+             "tool_calls": tool_calls or None},
+            raw=data,
+            token_usage=TokenUsage(
+                input_tokens=prompt_tokens, output_tokens=completion_tokens,
+            ),
+        )
+
+    # ── Qwen3.5: XML tool calling (grammar bypass) ──────────────────────
+    def _generate_qwen_xml(
+        self, messages, stop_sequences, response_format, tools_to_call_from, **kwargs,
+    ) -> ChatMessage:
+        """Qwen3.5 path — bypass grammar enforcement, inject tools as system
+        message, parse <tool_call> XML from output."""
+        # Pass tools_to_call_from=None so smolagents does NOT add tools/tool_choice
+        completion_kwargs = self._prepare_completion_kwargs(
+            messages=messages,
+            stop_sequences=stop_sequences,
+            response_format=response_format,
+            tools_to_call_from=None,
+            model=self.model_id,
+            custom_role_conversions=self.custom_role_conversions,
+            convert_images_to_image_urls=True,
+            **kwargs,
+        )
+
+        # Flatten content arrays + convert tool_call.arguments for Jinja template
+        flat_messages = [
+            self._fix_tool_call_args(self._flatten_content(m))
+            for m in completion_kwargs["messages"]
+        ]
+
+        # Inject tool descriptions as system message — replicates what the Jinja template would
+        # build if tools were in the body, but WITHOUT activating grammar enforcement
+        if tools_to_call_from:
+            tool_sys = self._build_tool_system(tools_to_call_from)
+            if flat_messages and flat_messages[0].get("role") == "system":
+                existing = flat_messages[0].get("content", "")
+                merged = tool_sys + ("\n\n" + existing if existing else "")
+                flat_messages[0] = {**flat_messages[0], "content": merged}
+            else:
+                flat_messages.insert(0, {"role": "system", "content": tool_sys})
+
+        # POST WITHOUT tools/tool_choice — no grammar sampler — no crash
+        body: dict = {
+            "model": completion_kwargs.get("model", self.model_id),
+            "messages": flat_messages,
+            "stream": False,
+        }
+        for k in ("temperature", "top_p", "presence_penalty", "max_tokens", "stop"):
+            if k in completion_kwargs:
+                body[k] = completion_kwargs[k]
+
+        data = self._post_with_retry(body)
+
+        choice = data.get("choices", [{}])[0]
+        msg = choice.get("message", {})
+        raw_content = msg.get("content", "") or ""
+
+        # Parse XML tool calls and strip <think>...</think> blocks from the response
+        tool_calls, content = self._parse_xml_tool_calls(raw_content)
+        final_content = content if content else None
+
+        usage = data.get("usage", {})
+        prompt_tokens = usage.get("prompt_tokens", 0) or 0
+        completion_tokens = usage.get("completion_tokens", 0) or 0
+        wall_s = time.monotonic() - self._wall_start
+        self._call_metrics.append({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "wall_s": wall_s,
+        })
+        return ChatMessage.from_dict(
+            {"role": msg.get("role", "assistant"), "content": final_content,
+             "tool_calls": tool_calls},
+            raw=data,
+            token_usage=TokenUsage(
+                input_tokens=prompt_tokens, output_tokens=completion_tokens,
+            ),
+        )
+
+    def _post_with_retry(self, body: dict) -> dict:
+        """POST to /v1/chat/completions with connection retry."""
+        self._wall_start = time.monotonic()
+        _max_retries = 2
+        for _attempt in range(_max_retries + 1):
+            try:
+                resp = requests.post(
+                    f"{self.llamacpp_base}/v1/chat/completions",
+                    json=body,
+                    timeout=300,
+                )
+                resp.raise_for_status()
+                return resp.json()
+            except requests.exceptions.ConnectionError:
+                if _attempt == _max_retries:
+                    raise
+                time.sleep(1.0 * (_attempt + 1))  # 1 s, then 2 s
+
+    def get_run_metrics(self) -> dict:
+        """Return aggregated metrics across all generate() calls since instantiation."""
+        if not self._call_metrics:
+            return {}
+        total_prompt = sum(m["prompt_tokens"] for m in self._call_metrics)
+        total_completion = sum(m["completion_tokens"] for m in self._call_metrics)
+        total_wall_s = sum(m["wall_s"] for m in self._call_metrics)
+        # Approximate decode tok/s from wall time (llama.cpp doesn't split prefill/decode in /v1)
+        avg_decode = total_completion / total_wall_s if total_wall_s else 0.0
+        return {
+            "calls": len(self._call_metrics),
+            "prompt_tokens": total_prompt,
+            "completion_tokens": total_completion,
+            "decode_tps": avg_decode,
+            "prefill_tps": None,  # /v1/chat/completions doesn't report prefill timing separately
+            "total_duration_s": total_wall_s,
+            "thinking": "off (enable_thinking=false)",
+            "thinking_tokens": 0,
+        }
+
 
 def get_model(
     model_size: str = DEFAULT_MODEL_SIZE,
     api_base: str | None = None,
+    backend: str | None = None,
     **kwargs,
 ) -> OllamaModel | OpenAIServerModel:
     """Create a model pointing at the local inference server.
 
-    Uses Ollama by default (0.8b or 2b recommended on 16GB systems).
-    Set XPUAGENTS_BACKEND=llamacpp to use llama.cpp SYCL with HuggingFace GGUFs.
-    Start the server: scripts/start_server_nothink.bat (or start_server.bat for thinking).
+    model_size can be:
+      Qwen3.5: "0.8b", "2b", "4b", "qwen-0.8b", "qwen-2b"
+      LFM2.5:  "lfm-1.2b"
     """
-    backend = os.environ.get("XPUAGENTS_BACKEND", "ollama").lower()
+    if backend is None:
+        backend = os.environ.get("XPUAGENTS_BACKEND", "ollama").lower()
+
+    # Pick sampling defaults based on model family
+    family = _detect_family(model_size)
+    base_params = LFM_TOOL_PARAMS if family == "lfm2" else QWEN_TOOL_PARAMS
 
     if backend == "llamacpp":
         base = api_base or LLAMA_CPP_BASE
-        # Use the actual GGUF filename as returned by llama-server
         gguf_name = LLAMACPP_GGUF_NAMES.get(model_size, f"Qwen3.5-{model_size}-Q4_K_M.gguf")
-        merged = {
-            **TOOL_CALLING_PARAMS,
-            **kwargs,
-            # Disable thinking at chat template level (Qwen3.5 hard switch)
-            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-        }
-        return OpenAIServerModel(
+        merged = {**base_params, **kwargs}
+        return LlamaCppModel(
             model_id=gguf_name,
-            api_base=base,
-            api_key="not-needed",
+            llamacpp_base=base,
             **merged,
         )
     else:
         base = api_base or OLLAMA_BASE
         model_id = OLLAMA_MODELS.get(model_size, f"qwen3.5:{model_size}")
-        merged = {**TOOL_CALLING_PARAMS, **kwargs}
+        merged = {**base_params, **kwargs}
         return OllamaModel(
             model_id=model_id,
             ollama_base=base,
             **merged,
         )
 
-# llama.cpp GGUF filenames (from lmstudio-community HuggingFace repo)
-# Server returns the GGUF filename as model_id — must match exactly.
+# llama.cpp GGUF filenames — server returns the filename as model_id
 LLAMACPP_GGUF_NAMES = {
+    # Qwen3.5 (lmstudio-community HuggingFace GGUFs)
     "4b": "Qwen3.5-4B-Q4_K_M.gguf",
     "2b": "Qwen3.5-2B-Q4_K_M.gguf",
     "0.8b": "Qwen3.5-0.8B-Q4_K_M.gguf",
+    "qwen-4b": "Qwen3.5-4B-Q4_K_M.gguf",
+    "qwen-2b": "Qwen3.5-2B-Q4_K_M.gguf",
+    "qwen-0.8b": "Qwen3.5-0.8B-Q4_K_M.gguf",
+    # LFM2.5 (LiquidAI official GGUF)
+    "lfm-1.2b": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
 }
+
+
+def check_backend_health(backend: str, model_id: str | None = None) -> tuple[bool, str]:
+    """Ping the inference backend. Returns (ok, human-readable message)."""
+    if backend == "llamacpp":
+        health_url = LLAMA_CPP_BASE.replace("/v1", "") + "/health"
+        try:
+            r = requests.get(health_url, timeout=3)
+            if r.status_code == 200:
+                return True, "llamacpp server is running"
+            return False, f"llamacpp server returned HTTP {r.status_code}"
+        except requests.exceptions.ConnectionError:
+            return False, (
+                "**llamacpp server is not running.**\n\n"
+                "Start it first:\n```\nxpu server\n```\n"
+                "Wait for `listening` to appear (first start has SYCL JIT compilation \u2014 1\u20133 min)."
+            )
+        except Exception as e:
+            return False, f"llamacpp health check failed: {e}"
+    else:
+        # Ollama
+        try:
+            r = requests.get(f"{OLLAMA_BASE}/api/tags", timeout=3)
+            if r.status_code != 200:
+                return False, f"Ollama returned HTTP {r.status_code}"
+            if model_id:
+                available = [m["name"] for m in r.json().get("models", [])]
+                if model_id not in available:
+                    avail_str = ", ".join(f"`{m}`" for m in available) if available else "none"
+                    return False, (
+                        f"**Ollama is running but model `{model_id}` is not installed.**\n\n"
+                        f"Available: {avail_str}\n\n"
+                        f"Install it with:\n```\nollama pull {model_id}\n```"
+                    )
+            return True, "Ollama is running"
+        except requests.exceptions.ConnectionError:
+            return False, (
+                "**Ollama is not running.**\n\n"
+                "Start it with:\n```\nollama serve\n```\n"
+                "Or open the Ollama app from the system tray."
+            )
+        except Exception as e:
+            return False, f"Ollama health check failed: {e}"

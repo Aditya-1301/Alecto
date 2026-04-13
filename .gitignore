@@ -14,3 +14,7 @@ models/
 *.gguf
 *.gguf.*
 *.safetensors
+
+# Agent sandbox (runtime files)
+sandbox/
+deprecated/

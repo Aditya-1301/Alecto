@@ -1,8 +1,7 @@
 """Shell command tool with strict allowlist safety guardrails."""
 
-import subprocess
-import shlex
 import re
+import subprocess
 
 from smolagents import Tool
 
@@ -29,6 +28,22 @@ ALLOWED_COMMANDS = {
     "nslookup",
     "tracert",
     "netstat",
+    "get-eventlog",
+    "get-wmiobject",
+    "get-ciminstance",
+    "get-localuser",
+    "get-localgroup",
+    "get-netipaddress",
+    "get-nettcpconnection",
+    "get-netudpendpoint",
+    "get-physicaldisk",
+    "get-counter",
+    "measure-object",
+    "select-object",
+    "where-object",
+    "sort-object",
+    "format-table",
+    "format-list",
 }
 
 # Patterns that are never allowed (case-insensitive)
@@ -54,33 +69,83 @@ BLOCKED_PATTERNS = [
     r"[|;].*\b(rm|del|remove)\b",
 ]
 
-TIMEOUT_SECONDS = 10
+TIMEOUT_SECONDS = 15
+
+# Patterns that indicate the model wrapped the command in a powershell invocation.
+# We strip these so the model can write either style and we handle it correctly.
+_POWERSHELL_WRAPPER = re.compile(
+    r'^powershell(?:\.exe)?\s+(?:-noprofile\s+)?(?:-noninteractive\s+)?'
+    r'(?:-executionpolicy\s+\S+\s+)?(?:-(?:command|c)\s+)',
+    re.IGNORECASE,
+)
+
+
+def _normalize_command(command: str) -> str:
+    """Strip any 'powershell -Command ...' wrapper the model might add.
+
+    The tool already runs commands via powershell internally; if the model
+    adds the wrapper itself, the first word becomes 'powershell' which fails
+    the allowlist check. This strips that outer wrapper transparently.
+    """
+    cmd = command.strip()
+    m = _POWERSHELL_WRAPPER.match(cmd)
+    if m:
+        cmd = cmd[m.end():]
+        # Strip surrounding quotes added by -Command "..."
+        if (cmd.startswith('"') and cmd.endswith('"')) or \
+           (cmd.startswith("'") and cmd.endswith("'")):
+            cmd = cmd[1:-1]
+    return cmd.strip()
 
 
 class ShellCommandTool(Tool):
     name = "run_shell"
     description = (
-        "Execute a PowerShell command on the local system. "
-        "Only read-only / monitoring commands are allowed. "
-        "Use for system information, process listing, network status, etc."
+        "Run a read-only PowerShell command on the local system and return its output. "
+        "Pass the PowerShell expression directly — do NOT prefix with 'powershell' or 'powershell -Command'. "
+        "Examples of correct usage:\n"
+        "  Get-Process | Sort-Object CPU -Descending | Select-Object -First 10\n"
+        "  Get-Process | Measure-Object | Select-Object -ExpandProperty Count\n"
+        "  Get-NetTcpConnection -State Established | Measure-Object | Select-Object -ExpandProperty Count\n"
+        "  systeminfo\n"
+        "  tasklist\n"
+        "Only read-only / monitoring commands are permitted."
     )
-    inputs = {"command": {"type": "string", "description": "The PowerShell command to run"}}
+    inputs = {
+        "command": {
+            "type": "string",
+            "description": (
+                "The PowerShell expression to run. "
+                "Write it directly, e.g. 'Get-Process | Measure-Object | Select-Object -ExpandProperty Count'. "
+                "Do NOT wrap in 'powershell -Command \"...\"'."
+            ),
+        }
+    }
     output_type = "string"
 
     def forward(self, command: str) -> str:
-        # Safety: check allowlist
-        base_cmd = command.strip().split()[0].lower() if command.strip() else ""
-        if base_cmd not in ALLOWED_COMMANDS:
-            return f"BLOCKED: '{base_cmd}' is not in the allowed command list."
+        # Strip any powershell -Command wrapper the model may have added
+        command = _normalize_command(command)
 
-        # Safety: check blocklist patterns
+        # Safety: check blocklist first (before allowlist, catches piped attacks)
         for pattern in BLOCKED_PATTERNS:
             if re.search(pattern, command, re.IGNORECASE):
-                return f"BLOCKED: Command matches a restricted pattern."
+                return "BLOCKED: Command matches a restricted pattern."
+
+        # Safety: extract the first verb and check allowlist.
+        # For pipeline expressions like "Get-Process | Sort-Object ...", the first
+        # word is the leading cmdlet which must be in the allowlist.
+        base_cmd = command.strip().split()[0].lower().rstrip(";") if command.strip() else ""
+        if base_cmd not in ALLOWED_COMMANDS:
+            allowed_sorted = ", ".join(sorted(ALLOWED_COMMANDS))
+            return (
+                f"BLOCKED: '{base_cmd}' is not in the allowed command list.\n"
+                f"Allowed commands: {allowed_sorted}"
+            )
 
         try:
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", command],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
                 capture_output=True,
                 text=True,
                 timeout=TIMEOUT_SECONDS,
@@ -92,3 +157,4 @@ class ShellCommandTool(Tool):
             return output[:4000] if output else "(no output)"
         except subprocess.TimeoutExpired:
             return f"TIMEOUT: Command exceeded {TIMEOUT_SECONDS}s limit."
+

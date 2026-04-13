@@ -6,7 +6,11 @@ from ddgs import DDGS
 
 class WebSearchTool(Tool):
     name = "web_search"
-    description = "Search the web using DuckDuckGo. Returns top results as text."
+    description = (
+        "Search the internet using DuckDuckGo. Use this ONLY for questions requiring "
+        "current web information (news, online docs, external services, etc.). "
+        "Do NOT use this for questions about local files, processes, or this machine."
+    )
     inputs = {"query": {"type": "string", "description": "The search query"}}
     output_type = "string"
 

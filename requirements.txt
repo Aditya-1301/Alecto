@@ -1,2 +1,12 @@
-smolagents[mcp]
-duckduckgo-search>=7.0
+# Stale — this project uses uv with pyproject.toml.
+# Run:  uv sync
+# This file exists only for tools that need a requirements.txt.
+ddgs>=9.13.0
+gguf>=0.18.0
+gradio>=4.0
+huggingface-hub>=1.10.1
+openai>=2.31.0
+prompt-toolkit>=3.0
+requests>=2.31.0
+rich>=13.0
+smolagents>=1.22.0

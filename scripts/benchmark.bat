@@ -8,8 +8,8 @@ set ZES_ENABLE_SYSMAN=1
 set UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1
 set GGML_SYCL_ENABLE_FLASH_ATTENTION=1
 
-set LLAMA_BIN=E:\llama-b8762-bin-win-sycl-x64
-set MODELS_DIR=d:\XPU_Agents\models
+set LLAMA_BIN=E:\llama-b8763-bin-win-sycl-x64
+set MODELS_DIR=d:\XPU_Agents\models\hf
 
 echo ============================================================
 echo  Benchmarking all GGUF models in %MODELS_DIR%
