@@ -14,3 +14,16 @@ dependencies = [
     "rich>=13.0",
     "smolagents>=1.22.0",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-timeout>=2.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires live Ollama or llama.cpp backend (skipped by default)",
+]
+addopts = "-v --tb=short"

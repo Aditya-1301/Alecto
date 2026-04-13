@@ -86,10 +86,14 @@ class SandboxExecuteTool(Tool):
         path = _resolve_sandbox_path(filename)
         if path is None:
             return "BLOCKED: Path escapes sandbox directory."
+
+        ext = path.suffix.lower()
+        if ext not in (".py", ".ps1", ".bat", ".cmd"):
+            return f"BLOCKED: Unsupported script type '{ext}'. Use .py, .ps1, or .bat."
+
         if not path.is_file():
             return f"File not found: sandbox/{filename}"
 
-        ext = path.suffix.lower()
         if ext == ".py":
             cmd = ["python", str(path)]
         elif ext == ".ps1":
@@ -97,7 +101,7 @@ class SandboxExecuteTool(Tool):
         elif ext in (".bat", ".cmd"):
             cmd = ["cmd", "/c", str(path)]
         else:
-            return f"BLOCKED: Unsupported script type '{ext}'. Use .py, .ps1, or .bat."
+            return f"BLOCKED: Unsupported script type '{ext}'. Use .py, .ps1, or .bat."  # unreachable (caught above)
 
         try:
             result = subprocess.run(
