@@ -12,7 +12,7 @@ REM    xpu server                   Start server only (current window)
 REM    xpu server --think           Server with thinking mode enabled
 REM
 REM  Extra flags forwarded to TUI / web:
-REM    --model-size 0.8b|2b|4b
+REM    --model-size 2b|lfm-1.2b|gemma4-e2b
 REM    --backend    ollama|llamacpp
 REM    --no-web-search
 REM    --no-sandbox
@@ -89,10 +89,31 @@ REM    then restores Windows default on exit. Single UAC prompt.
 if exist "%TDR_SET%"  del "%TDR_SET%"
 if exist "%TDR_DONE%" del "%TDR_DONE%"
 if exist "%TDR_HEARTBEAT%" del "%TDR_HEARTBEAT%"
+
+REM ── Check if fix_tdr.bat was already run (TdrDelay >= 60 in registry) ──
+REM    If so, skip the UAC prompt entirely — the persistent setting is enough.
+set TDR_ALREADY_SET=
+for /f "tokens=*" %%v in ('powershell -NoProfile -Command ^
+    "try { $v=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name TdrDelay -EA Stop).TdrDelay; if ($v -ge 60) { 'yes' } else { 'no' } } catch { 'no' }"') do (
+    set TDR_ALREADY_SET=%%v
+)
+
+if /i "%TDR_ALREADY_SET%"=="yes" (
+    echo  GPU timeout: 60 s ^(persistent — set by fix_tdr.bat^).
+    goto :after_tdr
+)
+
+echo.
+echo  NOTE: For a permanent fix that avoids this UAC prompt, run once:
+echo    scripts\fix_tdr.bat  (as Administrator^)  then reboot.
 echo.
 echo  Requesting administrator rights to manage GPU timeout for this session.
 echo  TdrDelay will be raised from 2 s to 60 s while xpu runs, then
 echo  automatically restored to the Windows default when you exit.
+echo.
+echo  WARNING: The session-scope TDR change only takes full effect after
+echo  the GPU driver resets.  Run scripts\fix_tdr.bat + reboot for reliable
+echo  protection from the first inference onwards.
 echo.
 start /b powershell -NoProfile -WindowStyle Hidden -Command ^
     "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""%PROJECT%\scripts\tdr_watcher.ps1"" -ProjectRoot ""%PROJECT%""' -Verb RunAs"
@@ -107,7 +128,7 @@ if %TDR_WAIT% gtr 15 (
 timeout /t 2 /nobreak >nul
 goto :tdr_wait
 :tdr_ready
-echo  GPU timeout: 60 s ^(session scope only^).
+echo  GPU timeout: 60 s ^(session scope — run fix_tdr.bat for a permanent fix^).
 :after_tdr
 
 REM ── 3b. Start background heartbeat (touches .tdr_heartbeat every 10 s) ──
@@ -134,7 +155,7 @@ if /i "%MODE%"=="server" (
     echo.
     "%LLAMA_BIN%\llama-server.exe" ^
       -m "%MODEL%" -ngl 99 -c 65536 -np 1 ^
-      --flash-attn --no-warmup ^
+      --flash-attn on --no-warmup ^
       --no-cache-prompt --cache-reuse 0 ^
       -ctk q8_0 -ctv q8_0 ^
       --mmap -sm none -mg 0 ^
@@ -144,6 +165,11 @@ if /i "%MODE%"=="server" (
 )
 
 REM ── 7. TUI / web: start server in background (with log) ─────
+REM  Kill any stale server from a previous session so port 8080 and the
+REM  log file are free before we write headers and start a fresh process.
+taskkill /F /IM llama-server.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
 echo  Starting XPU_Agents server in background...
 echo  Server log: %SERVER_LOG%
 echo.
@@ -154,7 +180,7 @@ echo  Context : 65536 tokens >> "%SERVER_LOG%"
 if defined THINK_FLAG (echo  Thinking: ON >> "%SERVER_LOG%") else (echo  Thinking: OFF >> "%SERVER_LOG%")
 echo. >> "%SERVER_LOG%"
 
-start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 65536 -np 1 --flash-attn --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
+start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 65536 -np 1 --flash-attn on --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
 
 REM ── 8. Poll /health until server is ready ────────────────────
 echo  Waiting for server to be ready...
@@ -170,7 +196,7 @@ if %WAIT_COUNT% gtr 60 (
     echo  ─────────────────────────────────────────────────────────
     echo  Full log: %SERVER_LOG%
     echo.
-    echo  Launching client anyway (it will report an error if server is unreachable).
+    echo  Launching client anyway ^(it will report an error if server is unreachable^).
     goto :launch_client
 )
 REM Check every 10s whether the server process already exited (crash / bad args)

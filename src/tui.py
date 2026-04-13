@@ -19,7 +19,7 @@ Launch:
 
 Slash commands (type inside the TUI):
     /help                   Show this command reference
-    /model <size>           Switch model  (0.8b | 2b | 4b | lfm-1.2b)
+    /model <size>           Switch model  (2b | lfm-1.2b | gemma4-e2b)
     /backend <name>         Switch backend  (ollama | llamacpp)
     /status                 Show current backend / model / feature flags
     /websearch on|off       Toggle web-search tool
@@ -49,8 +49,8 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-from src.agent_core import build_agent
-from src.models import check_backend_health, OLLAMA_MODELS, LLAMACPP_GGUF_NAMES
+from src.agent_core import build_agent, classify_difficulty, DIFFICULTY_MAX_STEPS
+from src.models import check_backend_health, try_restart_llamacpp_server, OLLAMA_MODELS, LLAMACPP_GGUF_NAMES
 
 # ─── Console ──────────────────────────────────────────────────────────────────
 # No explicit `width`: Rich re-queries shutil.get_terminal_size() on every
@@ -65,6 +65,7 @@ class TUIState:
     model_size: str = "2b"
     web_search: bool = False  # Off by default — 2B models confuse local vs web queries
     sandbox: bool = True
+    profile: str = "default"
 
 
 # ─── Spinner ──────────────────────────────────────────────────────────────────
@@ -194,7 +195,7 @@ _HELP_TEXT = """\
 | Command | Description |
 |---------|-------------|
 | `/help` | Show this reference |
-| `/model <size>` | Switch model: **0.8b**, **2b**, **4b**, **lfm-1.2b** |
+| `/model <size>` | Switch model: **2b**, **lfm-1.2b**, **gemma4-e2b** |
 | `/backend <name>` | Switch backend: **ollama**, **llamacpp** |
 | `/status` | Show backend, model, and feature flags |
 | `/websearch on\|off` | Toggle web-search tool |
@@ -313,7 +314,7 @@ def _expand_file_refs(text: str) -> tuple[str, list[str]]:
 
 # ─── Slash command handling ────────────────────────────────────────────────────
 
-_VALID_MODELS = ("0.8b", "2b", "4b", "lfm-1.2b", "qwen-0.8b", "qwen-2b")
+_VALID_MODELS = ("2b", "lfm-1.2b", "gemma4-e2b", "qwen-2b")
 _VALID_BACKENDS = ("ollama", "llamacpp")
 
 
@@ -352,6 +353,13 @@ def _handle_command(raw: str, state: TUIState) -> bool:
         else:
             state.model_size = args[0].lower()
             console.print(f"  [green]Model → {_model_label(state)}[/green]")
+            if state.backend == "llamacpp":
+                console.print(
+                    "  [dim]Note: llamacpp runs one model at a time. "
+                    "The server's loaded model is always used; this selection "
+                    "changes sampling defaults only. Restart the server with a "
+                    "different GGUF to actually switch models.[/dim]"
+                )
 
     elif cmd == "backend":
         if not args:
@@ -506,6 +514,20 @@ def _make_prompt_fn():
     return get_input
 
 
+# ─── Server auto-restart ──────────────────────────────────────────────────────
+
+def _can_auto_restart() -> bool:
+    """Return True if the env vars needed to restart llama-server are present.
+
+    These are exported by xpu.bat (Windows) and xpu.sh (Linux).
+    When the TUI is launched manually without those scripts, the vars are
+    absent and we fall back to the normal 'start the server yourself' message.
+    """
+    if sys.platform == "win32":
+        return bool(os.environ.get("LLAMA_BIN") and os.environ.get("MODEL"))
+    return bool(os.environ.get("LLAMA_SERVER") and os.environ.get("MODEL"))
+
+
 # ─── Main loop ────────────────────────────────────────────────────────────────
 
 def run_tui(
@@ -513,6 +535,7 @@ def run_tui(
     backend: str = "llamacpp",
     web_search: bool = False,
     sandbox: bool = True,
+    profile: str = "default",
 ) -> None:
     """Run the interactive TUI loop."""
     state = TUIState(
@@ -520,6 +543,7 @@ def run_tui(
         model_size=model_size,
         web_search=web_search,
         sandbox=sandbox,
+        profile=profile,
     )
     _print_header(state)
     get_input = _make_prompt_fn()
@@ -566,26 +590,67 @@ def run_tui(
         model_id = OLLAMA_MODELS.get(state.model_size) if state.backend == "ollama" else None
         ok, health_msg = check_backend_health(state.backend, model_id)
         if not ok:
-            console.print(
-                Panel(
-                    Markdown(health_msg),
-                    title="[red]Backend unavailable[/red]",
-                    border_style="red",
+            if state.backend == "llamacpp" and _can_auto_restart():
+                console.print(
+                    "[yellow]  Server not responding — attempting automatic restart…[/yellow]"
                 )
-            )
-            continue
+                from rich.status import Status
+                with Status(
+                    "[yellow]Waiting for server (JIT compilation may take 1–3 min on first start)…[/yellow]",
+                    console=console,
+                ):
+                    restarted, restart_msg = try_restart_llamacpp_server()
+                if restarted:
+                    console.print("[green]  Server restarted successfully.[/green]")
+                    ok = True
+                else:
+                    console.print(
+                        Panel(
+                            Markdown(
+                                health_msg + f"\n\n_Auto-restart failed: {restart_msg}_"
+                            ),
+                            title="[red]Backend unavailable[/red]",
+                            border_style="red",
+                        )
+                    )
+                    continue
+            else:
+                console.print(
+                    Panel(
+                        Markdown(health_msg),
+                        title="[red]Backend unavailable[/red]",
+                        border_style="red",
+                    )
+                )
+                continue
 
         # ── Run ──
         try:
             agent = build_agent(
                 model_size=state.model_size,
                 backend=state.backend,
+                profile=state.profile,
                 enable_web_search=state.web_search,
                 enable_sandbox=state.sandbox,
                 verbosity_level=0,
                 extra_step_callbacks=[TUIStepRenderer()],
                 logger=_silent_logger(),
             )
+            # ── Dynamic step limit (pre-flight, before patching the model) ──
+            # classify_difficulty is called on the raw model so the call is not
+            # counted in the spinner step numbers or the post-run metrics.
+            difficulty = classify_difficulty(agent.model, task)
+            agent.max_steps = DIFFICULTY_MAX_STEPS[difficulty]
+            console.print(
+                f"  [dim]Difficulty: {difficulty} → max {agent.max_steps} step"
+                f"{'s' if agent.max_steps != 1 else ''}[/dim]"
+            )
+
+            # Clear metrics accumulated by the classify call so the summary
+            # shows only the actual agent-run steps.
+            if hasattr(agent.model, "_call_metrics"):
+                agent.model._call_metrics.clear()
+
             _patch_model_spinner(agent.model)
 
             try:

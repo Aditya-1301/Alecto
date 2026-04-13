@@ -101,7 +101,7 @@ def test_llamacpp_health():
 # Model loading — verify each model produces a non-empty response
 # ─────────────────────────────────────────────────────────────────────────────
 
-_OLLAMA_MODEL_SIZES = ["0.8b", "2b", "lfm-1.2b"]
+_OLLAMA_MODEL_SIZES = ["2b", "lfm-1.2b", "gemma4-e2b"]
 
 
 @pytest.mark.integration

@@ -309,9 +309,16 @@ The crash occurred during KV cache checkpoint processing at `ggml_backend_sycl_b
 
 ### Fix (multi-pronged)
 
-**1. Increase Windows TDR timeout (most impactful):**
+**1. Increase Windows TDR timeout (most impactful — do this first):**
 Run `scripts\fix_tdr.bat` as Administrator, then reboot.
 Sets `TdrDelay=60` and `TdrDdiDelay=60` in the registry.
+
+> **Important**: `TdrDelay` is read by the GPU driver at initialization time.
+> Writing to the registry while the driver is loaded has **no effect on the running session**.
+> The change only takes effect after the display driver reinitializes (i.e., after a reboot).
+> The session-scope watcher in `xpu.bat` intentionally writes the value so it persists across
+> reboots only if the user hasn't already run `fix_tdr.bat`; it does NOT protect the current
+> session before that reboot. **Run `fix_tdr.bat` + reboot once to make TDR=60 permanent.**
 
 **2. SYCL environment variables (added to BAT scripts):**
 ```batch
@@ -321,16 +328,14 @@ set SYCL_CACHE_PERSISTENT=1
 
 **3. Server flags updated:**
 ```
---flash-attn       # Flash attention — O(1) KV memory, critical for 8k ctx
--c 8192            # Full 8k context (up from 2048)
+--flash-attn on    # Flash attention — O(1) KV memory, critical for large ctx
+-c 65536           # Context window (--flash-attn makes this feasible on iGPU)
 --no-warmup        # Skip warmup run that can trigger TDR on iGPU
--ctk q8_0          # Split onto separate line (BAT parsing fix)
--ctv q8_0          # Split onto separate line (BAT parsing fix)
+-ctk q8_0          # Quantized KV cache key — halves transfer vs f16
+-ctv q8_0          # Quantized KV cache value
 ```
 
 **4. BAT syntax fix:** `-ctk q8_0 -ctv q8_0` was on a single line with `^` continuation. When the server crashed, the BAT interpreter would show `-ctv is not recognized` because the crash interrupted mid-line. Now each flag is on its own `^`-continued line.
 
 ### Files
-- `scripts/start_server.bat` — Updated with all fixes
-- `scripts/start_server_nothink.bat` — Updated with all fixes
-- `scripts/fix_tdr.bat` — New script to set TDR timeout (run once as admin)
+- `scripts/fix_tdr.bat` — Set TDR timeout persistently (run once as admin + reboot)

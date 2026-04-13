@@ -15,9 +15,11 @@ from src.models import (
     LlamaCppModel,
     QWEN_TOOL_PARAMS,
     LFM_TOOL_PARAMS,
+    GEMMA4_TOOL_PARAMS,
     OLLAMA_MODELS,
     LLAMACPP_GGUF_NAMES,
     check_backend_health,
+    try_restart_llamacpp_server,
 )
 
 
@@ -28,9 +30,6 @@ from src.models import (
 class TestDetectFamily:
     def test_numeric_size_is_qwen(self):
         assert _detect_family("2b") == "qwen3"
-
-    def test_legacy_alias_is_qwen(self):
-        assert _detect_family("0.8b") == "qwen3"
 
     def test_explicit_qwen_prefix_is_qwen(self):
         assert _detect_family("qwen-2b") == "qwen3"
@@ -44,6 +43,12 @@ class TestDetectFamily:
     def test_qwen_gguf_filename_is_qwen(self):
         assert _detect_family("Qwen3.5-2B-Q4_K_M.gguf") == "qwen3"
 
+    def test_gemma_id_is_gemma4(self):
+        assert _detect_family("gemma4-e2b") == "gemma4"
+
+    def test_gemma_gguf_filename_is_gemma4(self):
+        assert _detect_family("gemma-4-E2B-it-Q4_K_M.gguf") == "gemma4"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Param dicts
@@ -55,6 +60,9 @@ class TestParamDicts:
 
     def test_max_tokens_is_1024_lfm(self):
         assert LFM_TOOL_PARAMS["max_tokens"] == 1024
+
+    def test_max_tokens_is_1024_gemma4(self):
+        assert GEMMA4_TOOL_PARAMS["max_tokens"] == 1024
 
     def test_lfm_has_low_temperature(self):
         assert LFM_TOOL_PARAMS["temperature"] <= 0.2
@@ -72,19 +80,21 @@ class TestParamDicts:
 
 class TestModelRegistries:
     def test_ollama_has_required_sizes(self):
-        for key in ("0.8b", "2b", "lfm-1.2b"):
+        for key in ("2b", "lfm-1.2b", "gemma4-e2b"):
             assert key in OLLAMA_MODELS, f"OLLAMA_MODELS missing '{key}'"
 
     def test_gguf_has_required_sizes(self):
-        for key in ("0.8b", "2b", "4b", "lfm-1.2b"):
+        for key in ("2b", "lfm-1.2b", "gemma4-e2b"):
             assert key in LLAMACPP_GGUF_NAMES, f"LLAMACPP_GGUF_NAMES missing '{key}'"
 
-    def test_gguf_qwen_filenames_contain_gguf(self):
-        for key in ("0.8b", "2b", "4b"):
-            assert LLAMACPP_GGUF_NAMES[key].endswith(".gguf")
+    def test_gguf_qwen_filename(self):
+        assert LLAMACPP_GGUF_NAMES["2b"].endswith(".gguf")
 
     def test_gguf_lfm_filename(self):
         assert "LFM" in LLAMACPP_GGUF_NAMES["lfm-1.2b"]
+
+    def test_gguf_gemma4_filename(self):
+        assert "gemma" in LLAMACPP_GGUF_NAMES["gemma4-e2b"].lower()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -97,10 +107,10 @@ class TestGetModel:
         assert isinstance(m, OllamaModel)
         assert m.model_id == "qwen3.5:2b"
 
-    def test_ollama_qwen_08b(self):
-        m = get_model("0.8b", backend="ollama")
+    def test_ollama_gemma4(self):
+        m = get_model("gemma4-e2b", backend="ollama")
         assert isinstance(m, OllamaModel)
-        assert m.model_id == "qwen3.5:0.8b"
+        assert m.model_id == "gemma4:e2b"
 
     def test_ollama_lfm(self):
         m = get_model("lfm-1.2b", backend="ollama")
@@ -113,13 +123,19 @@ class TestGetModel:
         assert m.model_id == "Qwen3.5-2B-Q4_K_M.gguf"
         assert m._family == "qwen3"
 
-    def test_llamacpp_qwen_08b(self):
-        m = get_model("0.8b", backend="llamacpp")
+    def test_llamacpp_gemma4(self):
+        import requests as req
+        with patch("requests.get", side_effect=req.exceptions.ConnectionError("refused")):
+            m = get_model("gemma4-e2b", backend="llamacpp")
         assert isinstance(m, LlamaCppModel)
-        assert m.model_id == "Qwen3.5-0.8B-Q4_K_M.gguf"
+        assert m.model_id == "gemma-4-E2B-it-Q4_K_M.gguf"
+        assert m._family == "gemma4"
 
     def test_llamacpp_lfm(self):
-        m = get_model("lfm-1.2b", backend="llamacpp")
+        import requests as req
+        # Simulate no server running so family falls back to model_id detection
+        with patch("requests.get", side_effect=req.exceptions.ConnectionError("refused")):
+            m = get_model("lfm-1.2b", backend="llamacpp")
         assert isinstance(m, LlamaCppModel)
         assert m.model_id == "LFM2.5-1.2B-Instruct-Q4_K_M.gguf"
         assert m._family == "lfm2"
@@ -195,6 +211,67 @@ class TestLlamaCppParseXml:
         tool_calls, _ = LlamaCppModel._parse_xml_tool_calls(raw)
         ids = [tc["id"] for tc in tool_calls]
         assert len(ids) == len(set(ids))
+
+    # ── Fallback 1: bare <function=...> without <tool_call> wrapper ───────────
+
+    def test_bare_function_tag_no_wrapper(self):
+        """Model omits <tool_call> / </tool_call> but still uses <function=> tags."""
+        raw = (
+            "<function=web_search>\n"
+            "<parameter=query>bird record</parameter>\n"
+            "</function>"
+        )
+        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "web_search"
+        args = json.loads(tool_calls[0]["function"]["arguments"])
+        assert args["query"] == "bird record"
+        assert remaining == ""
+
+    # ── Fallback 2: Action: {JSON} with stray </parameter></function> suffix ──
+
+    def test_action_json_plain(self):
+        """Model outputs smolagents-style Action: {JSON} for final_answer."""
+        raw = (
+            'Action:\n'
+            '{\n'
+            '  "name": "final_answer",\n'
+            '  "arguments": {"answer": "The answer is 42."}\n'
+            '}'
+        )
+        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
+        assert tool_calls is not None
+        assert tool_calls[0]["function"]["name"] == "final_answer"
+        args = json.loads(tool_calls[0]["function"]["arguments"])
+        assert args["answer"] == "The answer is 42."
+
+    def test_action_json_with_stray_xml_suffix(self):
+        """The exact failure seen in production: Action:{JSON} followed by </parameter></function>."""
+        raw = (
+            'Action:\n'
+            '{\n'
+            '  "name": "final_answer",\n'
+            '  "arguments": {"answer": "Fear and Hunger was made using RPGMaker by Miro Haverinen (orange online)."}\n'
+            '}\n'
+            '</parameter>\n'
+            '</function>'
+        )
+        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
+        assert tool_calls is not None, "Should recover from stray XML closing tags"
+        assert tool_calls[0]["function"]["name"] == "final_answer"
+        args = json.loads(tool_calls[0]["function"]["arguments"])
+        assert "RPGMaker" in args["answer"]
+        assert remaining == ""
+
+    def test_action_json_stray_tags_not_in_remaining(self):
+        """Stray EOF XML tags must be stripped from remaining content too."""
+        raw = "Some explanation text.\n</parameter>\n</function>"
+        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
+        assert tool_calls is None
+        assert "</parameter>" not in remaining
+        assert "</function>" not in remaining
+        assert "Some explanation text." in remaining
 
 
 class TestLlamaCppFlattenContent:
@@ -347,6 +424,26 @@ class TestLlamaCppModelGenerate:
         body = mock_post.call_args[1]["json"]
         assert "tools" not in body, "Qwen path must NOT send tools to avoid grammar crash"
 
+    def test_server_family_overrides_client_model_id(self):
+        """When server reports a Qwen model but user selected lfm-1.2b in TUI,
+        the family must be qwen3 (not lfm2) to avoid the grammar crash."""
+        import requests as req
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {
+            "data": [{"id": "Qwen3.5-2B-Q4_K_M.gguf"}]
+        }
+        with patch("requests.get", return_value=models_resp):
+            m = get_model("lfm-1.2b", backend="llamacpp")
+        assert m._family == "qwen3", "Server reported Qwen — must use Qwen XML path"
+
+    def test_server_family_fallback_on_unreachable(self):
+        """When the server is unreachable, fall back to family detection from model_id."""
+        import requests as req
+        with patch("requests.get", side_effect=req.exceptions.ConnectionError("refused")):
+            m = get_model("lfm-1.2b", backend="llamacpp")
+        assert m._family == "lfm2", "Should fall back to lfm2 from model_id"
+
     def test_qwen_xml_tool_calls_extracted(self):
         m = get_model("2b", backend="llamacpp")
         raw_xml = (
@@ -365,7 +462,10 @@ class TestLlamaCppModelGenerate:
 
     def test_lfm_passes_tools_when_provided(self):
         """LFM2.5 native path should forward tools to the request body."""
-        m = get_model("lfm-1.2b", backend="llamacpp")
+        import requests as req
+        # Isolate from a potentially running server so LFM family is used
+        with patch("requests.get", side_effect=req.exceptions.ConnectionError("refused")):
+            m = get_model("lfm-1.2b", backend="llamacpp")
         assert m._family == "lfm2"
         native_tcs = [
             {
@@ -469,3 +569,35 @@ class TestCheckBackendHealth:
             ok, msg = check_backend_health("llamacpp")
         assert ok is False
         assert "llamacpp" in msg.lower() or "not running" in msg.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# try_restart_llamacpp_server
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestTryRestartLlamacppServer:
+    def test_returns_false_when_env_vars_absent(self, monkeypatch):
+        """Without LLAMA_BIN / LLAMA_SERVER, restart reports env vars missing."""
+        monkeypatch.delenv("LLAMA_BIN",     raising=False)
+        monkeypatch.delenv("LLAMA_SERVER",  raising=False)
+        monkeypatch.delenv("MODEL",         raising=False)
+        ok, msg = try_restart_llamacpp_server()
+        assert ok is False
+        assert "not set" in msg.lower() or "cannot" in msg.lower()
+
+    def test_returns_false_when_model_missing(self, monkeypatch, tmp_path):
+        """Binary present but MODEL points to a non-existent file."""
+        import sys
+        if sys.platform == "win32":
+            # Create a dummy exe so the binary check passes
+            dummy_bin = tmp_path / "llama-server.exe"
+            dummy_bin.write_text("fake")
+            monkeypatch.setenv("LLAMA_BIN", str(tmp_path))
+        else:
+            dummy_bin = tmp_path / "llama-server"
+            dummy_bin.write_text("fake")
+            dummy_bin.chmod(0o755)
+            monkeypatch.setenv("LLAMA_SERVER", str(dummy_bin))
+        monkeypatch.setenv("MODEL", str(tmp_path / "nonexistent.gguf"))
+        ok, msg = try_restart_llamacpp_server()
+        assert ok is False

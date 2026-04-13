@@ -23,6 +23,7 @@ from src.tools.sandbox import SandboxWriteTool, SandboxDeleteTool, SandboxExecut
 def build_agent(
     model_size: str | None = None,
     backend: str | None = None,
+    profile: str = "default",
     enable_web_search: bool = True,
     enable_sandbox: bool = True,
     verbosity_level: int = 0,
@@ -34,8 +35,9 @@ def build_agent(
     Args:
         model_size: "0.8b", "2b", "4b", or "lfm-1.2b". Defaults to 2b.
         backend: "ollama" or "llamacpp". Defaults to XPUAGENTS_BACKEND env var.
-        enable_web_search: Include the web search tool.
-        enable_sandbox: Include sandbox file/script tools.
+        profile: Specialization profile ("default", "sysadmin", "developer", "researcher").
+        enable_web_search: Include the web search tool (overridden by profile).
+        enable_sandbox: Include sandbox file/script tools (overridden by profile).
         verbosity_level: smolagents console verbosity (0 = silent, 1 = steps, 2 = verbose).
         extra_step_callbacks: Additional step callbacks (e.g. TUIStepRenderer).
     """
@@ -45,14 +47,43 @@ def build_agent(
     model = get_model(model_size=model_size or "2b", **model_kwargs)
 
     tools = []
-    if enable_web_search:
-        tools.append(WebSearchTool())
-    tools.append(ShellCommandTool())
-    tools.append(FileReadTool())
-    if enable_sandbox:
-        tools.extend([SandboxWriteTool(), SandboxDeleteTool(), SandboxExecuteTool()])
 
-    loop_detector = LoopDetector(max_identical=2, max_no_action=2)
+    _VALID_PROFILES = {"default", "sysadmin", "developer", "researcher"}
+    if profile not in _VALID_PROFILES:
+        import warnings
+        warnings.warn(
+            f"Unknown profile '{profile}'. Valid options: {sorted(_VALID_PROFILES)}. "
+            "Falling back to 'default'.",
+            UserWarning,
+            stacklevel=2,
+        )
+        profile = "default"
+
+    # Configure tools based on profile.
+    # Note: --no-web-search / --no-sandbox only apply to the "default" profile.
+    if profile == "sysadmin":
+        # Shell diagnostics + file inspection; no write access, no web
+        tools.append(ShellCommandTool())
+        tools.append(FileReadTool())
+    elif profile == "developer":
+        # Code writing/running + shell for build commands
+        tools.append(ShellCommandTool())
+        tools.append(FileReadTool())
+        tools.extend([SandboxWriteTool(), SandboxDeleteTool(), SandboxExecuteTool()])
+    elif profile == "researcher":
+        # Web research + ability to save findings
+        tools.append(WebSearchTool())
+        tools.append(FileReadTool())
+        tools.extend([SandboxWriteTool(), SandboxDeleteTool()])
+    else:  # default
+        if enable_web_search:
+            tools.append(WebSearchTool())
+        tools.append(ShellCommandTool())
+        tools.append(FileReadTool())
+        if enable_sandbox:
+            tools.extend([SandboxWriteTool(), SandboxDeleteTool(), SandboxExecuteTool()])
+
+    loop_detector = LoopDetector(max_identical=2, max_no_action=2, max_per_tool=2)
     step_collector = StepCollector()
     step_callbacks = [loop_detector, step_collector]
     if extra_step_callbacks:
@@ -62,7 +93,7 @@ def build_agent(
         tools=tools,
         model=model,
         instructions=TOOL_CALL_SYSTEM_PROMPT,
-        max_steps=10,
+        max_steps=6,
         planning_interval=None,
         final_answer_checks=[check_answer_not_empty],
         step_callbacks=step_callbacks,
@@ -74,10 +105,60 @@ def build_agent(
     return agent
 
 
+# ── Dynamic difficulty classification ────────────────────────────────────────
+
+_DIFFICULTY_CLASSIFY_PROMPT = """\
+Classify the difficulty of the following task into exactly one category.
+
+easy     — answerable from training knowledge or a single quick lookup.
+           Examples: "What year did WWII end?", "Largest bird ever?",
+                     "Define recursion", "What is the capital of France?"
+moderate — requires 1–2 tool calls or comparing / summarising information.
+           Examples: "Compare Python vs Java", "Today's news on topic X",
+                     "What files are in folder Y?"
+difficult — requires 3+ tool calls, file analysis, multi-step code generation,
+            or writing results to disk.
+           Examples: "Build a script that does X", "Debug and fix this error",
+                     "Research and compare 5 products then write a report"
+
+Respond with ONLY one word — easy, moderate, or difficult — and nothing else.
+
+Task: {task}"""
+
+# Maps difficulty label → max_steps for the agent run
+DIFFICULTY_MAX_STEPS: dict[str, int] = {
+    "easy": 2,
+    "moderate": 4,
+    "difficult": 6,
+}
+
+
+def classify_difficulty(model, task: str) -> str:
+    """Pre-flight difficulty classification using the agent's own model.
+
+    Returns 'easy', 'moderate', or 'difficult'. Never raises — returns 'easy'
+    (the most conservative limit) on any failure so the run still proceeds.
+    """
+    from smolagents.models import ChatMessage, MessageRole
+
+    prompt = _DIFFICULTY_CLASSIFY_PROMPT.format(task=task)
+    messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
+    try:
+        response = model.generate(messages)
+        text = (response.content or "").strip().lower()
+        for key in ("difficult", "moderate", "easy"):  # longest match first
+            if key in text:
+                return key
+    except Exception:
+        pass
+    return "easy"
+
+
 def run_once(agent: ToolCallingAgent, task: str) -> str:
     """Run a single task and return the result."""
     result = agent.run(task)
     return str(result)
+
 
 
 def interactive(agent: ToolCallingAgent):
@@ -109,6 +190,7 @@ def main():
     parser.add_argument("--model-size", "-m", default=None, help="Model: 0.8b, 2b, 4b, lfm-1.2b")
     parser.add_argument("--backend", "-b", default=None, help="Backend: ollama or llamacpp")
     parser.add_argument("--port", "-p", type=int, default=7860, help="Web UI port (default: 7860)")
+    parser.add_argument("--profile", default="default", help="Specialization profile: default, sysadmin, developer, researcher")
     parser.add_argument("--no-web-search", action="store_true", help="Disable web search tool")
     parser.add_argument("--no-sandbox", action="store_true", help="Disable sandbox tools")
     args = parser.parse_args()
@@ -117,6 +199,7 @@ def main():
     sandbox = not args.no_sandbox
     model_size = args.model_size or "2b"
     backend = args.backend  # None = read from env
+    profile = args.profile
 
     if args.web:
         from src.web_ui import create_ui
@@ -136,12 +219,14 @@ def main():
             backend=backend,
             web_search=web_search,
             sandbox=sandbox,
+            profile=profile,
         )
         return
 
     agent = build_agent(
         model_size=args.model_size,
         backend=args.backend,
+        profile=profile,
         enable_web_search=web_search,
         enable_sandbox=sandbox,
     )

@@ -4,13 +4,17 @@ Connects to Ollama via its native API with thinking disabled.
 Falls back to llama.cpp server if XPUAGENTS_BACKEND=llamacpp.
 
 Supported model families:
-  - Qwen3.5 (0.8B, 2B, 4B) — XML tool calling to avoid <think> grammar crash
+  - Qwen3.5 (2B) — XML tool calling to avoid <think> grammar crash
   - LFM2.5 (1.2B) — native grammar-constrained JSON tool calling (no <think> issue)
+  - Gemma 4 E2B — native grammar-constrained JSON tool calling
 """
 
 import json
 import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import requests
 from smolagents import OpenAIServerModel, Tool
@@ -33,6 +37,13 @@ LFM_TOOL_PARAMS = {
     "max_tokens": 1024,
 }
 
+# Gemma 4: Google recommended params for instruction-following
+GEMMA4_TOOL_PARAMS = {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "max_tokens": 1024,
+}
+
 # Backward-compat alias — callers that import TOOL_CALLING_PARAMS still work
 TOOL_CALLING_PARAMS = QWEN_TOOL_PARAMS
 
@@ -50,11 +61,10 @@ LLAMA_CPP_BASE = "http://localhost:8080/v1"
 # Available Ollama model IDs.
 OLLAMA_MODELS = {
     "qwen-2b": "qwen3.5:2b",
-    "qwen-0.8b": "qwen3.5:0.8b",
     "lfm-1.2b": "lfm2.5-thinking:1.2b",
+    "gemma4-e2b": "gemma4:e2b",
     # Legacy aliases
     "2b": "qwen3.5:2b",
-    "0.8b": "qwen3.5:0.8b",
 }
 
 # Default model for the primary agent pipeline (2B for best quality)
@@ -64,11 +74,13 @@ DEFAULT_MODEL_SIZE = "2b"
 def _detect_family(model_id: str) -> str:
     """Detect model family from model ID or GGUF filename.
 
-    Returns 'lfm2' or 'qwen3' (default).
+    Returns 'lfm2', 'gemma4', or 'qwen3' (default).
     """
     lower = model_id.lower()
     if "lfm" in lower:
         return "lfm2"
+    if "gemma" in lower:
+        return "gemma4"
     return "qwen3"
 
 
@@ -286,13 +298,33 @@ class LlamaCppModel(OpenAIServerModel):
         if self.llamacpp_base.endswith("/v1"):
             self.llamacpp_base = self.llamacpp_base[:-3]
         self._call_metrics: list[dict] = []
-        self._family = _detect_family(model_id)
+        # Detect family from the server's *actual* loaded model, not the client-supplied
+        # model_id. llama.cpp runs one model at a time; if the user selects e.g. lfm-1.2b
+        # in the TUI while the server still has Qwen3.5-2B loaded, passing tools= in the
+        # request body crashes the Qwen3.5 grammar sampler (<think> prefix → 400).
+        self._family = self._detect_server_family(model_id)
         super().__init__(
             model_id=model_id,
             api_base=f"{self.llamacpp_base}/v1",
             api_key="not-needed",
             **kwargs,
         )
+
+    def _detect_server_family(self, fallback_model_id: str) -> str:
+        """Query /v1/models to get the actual loaded model family.
+
+        Falls back to detecting from the supplied model_id if the server is
+        unreachable (e.g. first-time startup before health check passes).
+        """
+        try:
+            r = requests.get(f"{self.llamacpp_base}/v1/models", timeout=2)
+            if r.status_code == 200:
+                models = r.json().get("data", [])
+                if models:
+                    return _detect_family(models[0].get("id", fallback_model_id))
+        except Exception:
+            pass
+        return _detect_family(fallback_model_id)
 
     @classmethod
     def _build_tool_system(cls, tools: list) -> str:
@@ -304,7 +336,12 @@ class LlamaCppModel(OpenAIServerModel):
 
     @staticmethod
     def _parse_xml_tool_calls(content: str) -> tuple:
-        """Extract <tool_call>...</tool_call> blocks from model output.
+        """Extract tool calls from model output with three-tier fallback.
+
+        1. <tool_call><function=NAME>...<parameter=K>V</parameter>...</function></tool_call>
+        2. <function=NAME>...</function>  (no outer <tool_call> wrapper)
+        3. Action: {JSON}  (smolagents JSON style, sometimes emitted by Qwen3.5 for
+           final_answer, often with stray </parameter></function> XML suffix)
 
         Returns (tool_calls_list_or_None, remaining_text).
         Also strips <think>...</think> blocks from the output.
@@ -338,6 +375,53 @@ class LlamaCppModel(OpenAIServerModel):
                 "function": {"name": fn_name, "arguments": json.dumps(args)},
             })
         remaining = tc_re.sub("", clean).strip()
+
+        if not tool_calls:
+            # Fallback 1: <function=NAME>...</function> without <tool_call> wrapper.
+            # Qwen3.5 sometimes omits the outer tags.
+            fn_bare_re = re.compile(
+                r"<function=([^\n>]+)>(.*?)</function>",
+                re.DOTALL,
+            )
+            for fn_m in fn_bare_re.finditer(clean):
+                fn_name = fn_m.group(1).strip()
+                args = {
+                    pm.group(1).strip(): pm.group(2).strip()
+                    for pm in pm_re.finditer(fn_m.group(2))
+                }
+                tool_calls.append({
+                    "id": f"call_{len(tool_calls)}",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": json.dumps(args)},
+                })
+            if tool_calls:
+                remaining = fn_bare_re.sub("", clean).strip()
+
+        if not tool_calls:
+            # Fallback 2: Action: {JSON}  (smolagents-style JSON, emitted by Qwen3.5 for
+            # final_answer).  Strip stray XML closing tags first, then use raw_decode so
+            # we stop at the first valid JSON object regardless of trailing garbage.
+            stripped = re.sub(r"</(?:parameter|function|tool_call)>\s*", "", clean).strip()
+            action_m = re.search(r"Action:\s*(\{)", stripped)
+            if action_m:
+                blob_start = action_m.start(1)
+                try:
+                    action, _ = json.JSONDecoder().raw_decode(stripped[blob_start:])
+                    if isinstance(action, dict) and "name" in action:
+                        tool_calls.append({
+                            "id": "call_0",
+                            "type": "function",
+                            "function": {
+                                "name": action["name"],
+                                "arguments": json.dumps(action.get("arguments", {})),
+                            },
+                        })
+                        remaining = stripped[: action_m.start()].strip()
+                except (json.JSONDecodeError, KeyError, ValueError):
+                    pass
+
+        # Always strip residual stray XML closing tags from the returned content
+        remaining = re.sub(r"</(?:parameter|function|tool_call)>\s*", "", remaining).strip()
         return (tool_calls or None), remaining
 
     @staticmethod
@@ -381,7 +465,7 @@ class LlamaCppModel(OpenAIServerModel):
         tools_to_call_from=None,
         **kwargs,
     ) -> ChatMessage:
-        if self._family == "lfm2":
+        if self._family in ("lfm2", "gemma4"):
             return self._generate_native(messages, stop_sequences, response_format,
                                          tools_to_call_from, **kwargs)
         return self._generate_qwen_xml(messages, stop_sequences, response_format,
@@ -580,19 +664,25 @@ def get_model(
     """Create a model pointing at the local inference server.
 
     model_size can be:
-      Qwen3.5: "0.8b", "2b", "4b", "qwen-0.8b", "qwen-2b"
+      Qwen3.5: "2b", "qwen-2b"
       LFM2.5:  "lfm-1.2b"
+      Gemma 4: "gemma4-e2b"
     """
     if backend is None:
         backend = os.environ.get("XPUAGENTS_BACKEND", "ollama").lower()
 
     # Pick sampling defaults based on model family
     family = _detect_family(model_size)
-    base_params = LFM_TOOL_PARAMS if family == "lfm2" else QWEN_TOOL_PARAMS
+    if family == "lfm2":
+        base_params = LFM_TOOL_PARAMS
+    elif family == "gemma4":
+        base_params = GEMMA4_TOOL_PARAMS
+    else:
+        base_params = QWEN_TOOL_PARAMS
 
     if backend == "llamacpp":
         base = api_base or LLAMA_CPP_BASE
-        gguf_name = LLAMACPP_GGUF_NAMES.get(model_size, f"Qwen3.5-{model_size}-Q4_K_M.gguf")
+        gguf_name = LLAMACPP_GGUF_NAMES.get(model_size, "Qwen3.5-2B-Q4_K_M.gguf")
         merged = {**base_params, **kwargs}
         return LlamaCppModel(
             model_id=gguf_name,
@@ -612,15 +702,98 @@ def get_model(
 # llama.cpp GGUF filenames — server returns the filename as model_id
 LLAMACPP_GGUF_NAMES = {
     # Qwen3.5 (lmstudio-community HuggingFace GGUFs)
-    "4b": "Qwen3.5-4B-Q4_K_M.gguf",
     "2b": "Qwen3.5-2B-Q4_K_M.gguf",
-    "0.8b": "Qwen3.5-0.8B-Q4_K_M.gguf",
-    "qwen-4b": "Qwen3.5-4B-Q4_K_M.gguf",
     "qwen-2b": "Qwen3.5-2B-Q4_K_M.gguf",
-    "qwen-0.8b": "Qwen3.5-0.8B-Q4_K_M.gguf",
-    # LFM2.5 (LiquidAI official GGUF)
+    # LFM2.5 (LiquidAI official GGUF — LiquidAI/LFM2.5-1.2B-Instruct-GGUF)
     "lfm-1.2b": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    # Gemma 4 E2B (bartowski/google_gemma-4-E2B-it-GGUF)
+    "gemma4-e2b": "gemma-4-E2B-it-Q4_K_M.gguf",
 }
+
+
+def try_restart_llamacpp_server() -> tuple[bool, str]:
+    """Attempt to restart the llamacpp server using env vars set by xpu.bat / xpu.sh.
+
+    Returns (success, message).  Blocks for up to ~3 minutes while polling.
+    Only works when the TUI was launched via xpu.bat (Windows) or xpu.sh (Linux),
+    because LLAMA_BIN / LLAMA_SERVER and MODEL must be present in the environment.
+    """
+    # ── Resolve binary ─────────────────────────────────────────────────────
+    if sys.platform == "win32":
+        llama_bin = os.environ.get("LLAMA_BIN", "")
+        if not llama_bin:
+            return False, "LLAMA_BIN env var not set — cannot auto-restart"
+        exe = Path(llama_bin) / "llama-server.exe"
+    else:
+        llama_server_env = os.environ.get("LLAMA_SERVER", "")
+        if not llama_server_env:
+            return False, "LLAMA_SERVER env var not set — cannot auto-restart"
+        exe = Path(llama_server_env)
+
+    if not exe.exists():
+        return False, f"llama-server binary not found at {exe}"
+
+    # ── Resolve model ───────────────────────────────────────────────────────
+    model = os.environ.get("MODEL", "")
+    if not model or not Path(model).exists():
+        return False, "MODEL env var not set or file not found"
+
+    # ── Build command (mirrors xpu.bat / xpu.sh server args) ───────────────
+    reasoning_env = os.environ.get("REASONING", "--reasoning-format none")
+    reasoning_args = reasoning_env.split() if reasoning_env.strip() else []
+    server_log = os.environ.get("SERVER_LOG", "")
+
+    cmd = [
+        str(exe), "-m", model,
+        "-ngl", "99", "-c", "65536", "-np", "1",
+        "--flash-attn", "on", "--no-warmup",
+        "--no-cache-prompt", "--cache-reuse", "0",
+        "-ctk", "q8_0", "-ctv", "q8_0",
+        "--mmap", "-sm", "none", "-mg", "0",
+        "--host", "0.0.0.0", "--port", "8080",
+        "--jinja",
+    ] + reasoning_args + ["--timeout", "120"]
+
+    # ── Kill any stale server process ───────────────────────────────────────
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "llama-server.exe"],
+            capture_output=True,
+        )
+    else:
+        subprocess.run(["pkill", "-f", "llama-server"], capture_output=True)
+    time.sleep(1)
+
+    # ── Launch in background ────────────────────────────────────────────────
+    try:
+        extra: dict = {}
+        log_handle = None
+        if server_log:
+            Path(server_log).parent.mkdir(parents=True, exist_ok=True)
+            log_handle = open(server_log, "ab")  # noqa: SIM115 (intentional long-lived handle)
+            extra = {"stdout": log_handle, "stderr": log_handle}
+        else:
+            extra = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+
+        if sys.platform == "win32":
+            subprocess.Popen(cmd, **extra, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            subprocess.Popen(cmd, **extra, start_new_session=True, close_fds=True)
+    except Exception as exc:
+        return False, f"Failed to start server process: {exc}"
+
+    # ── Poll /health until ready ────────────────────────────────────────────
+    health_url = LLAMA_CPP_BASE.replace("/v1", "") + "/health"
+    for _ in range(90):  # up to 3 min (90 × 2 s)
+        time.sleep(2)
+        try:
+            r = requests.get(health_url, timeout=3)
+            if r.status_code == 200:
+                return True, "Server restarted successfully."
+        except Exception:
+            pass
+
+    return False, "Server did not become ready within 3 minutes."
 
 
 def check_backend_health(backend: str, model_id: str | None = None) -> tuple[bool, str]:

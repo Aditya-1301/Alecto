@@ -36,10 +36,17 @@ class FileReadTool(Tool):
             return f"File not found: {resolved}"
 
         try:
-            with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read(MAX_READ_BYTES)
-            if len(content) == MAX_READ_BYTES:
-                content += "\n... (truncated)"
-            return content
+            file_size = os.path.getsize(resolved)
+            if file_size <= MAX_READ_BYTES:
+                with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read(MAX_READ_BYTES)
+            # Large file: read head and tail in binary mode for safe seeking
+            half = MAX_READ_BYTES // 2
+            with open(resolved, "rb") as f:
+                head = f.read(half).decode("utf-8", errors="replace")
+                f.seek(max(0, file_size - half))
+                tail = f.read(half).decode("utf-8", errors="replace")
+            skipped = file_size - MAX_READ_BYTES
+            return head + f"\n\n... [TRUNCATED ~{skipped} bytes] ...\n\n" + tail
         except Exception as e:
             return f"Error reading file: {e}"

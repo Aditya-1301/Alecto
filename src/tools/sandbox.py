@@ -33,7 +33,9 @@ class SandboxWriteTool(Tool):
     description = (
         "Create or overwrite a file in the agent sandbox directory. "
         "Use for saving scripts, notes, data, or any generated output. "
-        "Subdirectories are created automatically."
+        "Subdirectories are created automatically.\n"
+        "Example call:\n"
+        '{"filename": "test.py", "content": "print(\'Hello World\')"}'
     )
     inputs = {
         "filename": {"type": "string", "description": "File path relative to sandbox/ (e.g. 'report.txt' or 'scripts/check.py')"},
@@ -54,7 +56,7 @@ class SandboxWriteTool(Tool):
 
 class SandboxDeleteTool(Tool):
     name = "sandbox_delete"
-    description = "Delete a file from the agent sandbox directory."
+    description = "Delete a file from the agent sandbox directory.\nExample call:\n{\"filename\": \"test.py\"}"
     inputs = {
         "filename": {"type": "string", "description": "File path relative to sandbox/"},
     }
@@ -75,7 +77,9 @@ class SandboxExecuteTool(Tool):
     description = (
         "Execute a Python (.py) or PowerShell (.ps1) script from the sandbox. "
         "The script must already exist (use sandbox_write first). "
-        "Returns stdout. Timeout: 30 seconds."
+        "Returns stdout. Timeout: 30 seconds.\n"
+        "Example call:\n"
+        '{"filename": "test.py"}'
     )
     inputs = {
         "filename": {"type": "string", "description": "Script file to execute (.py or .ps1)"},
@@ -95,6 +99,15 @@ class SandboxExecuteTool(Tool):
             return f"File not found: sandbox/{filename}"
 
         if ext == ".py":
+            # Syntax check first
+            syntax_check = subprocess.run(
+                ["python", "-m", "py_compile", str(path)],
+                capture_output=True,
+                text=True,
+                cwd=str(SANDBOX_ROOT)
+            )
+            if syntax_check.returncode != 0:
+                return f"SyntaxError before execution:\n{syntax_check.stderr.strip()}"
             cmd = ["python", str(path)]
         elif ext == ".ps1":
             cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
@@ -112,9 +125,14 @@ class SandboxExecuteTool(Tool):
                 cwd=str(SANDBOX_ROOT),
             )
             output = result.stdout.strip()
+            if len(output) > 4000:
+                output = output[:2000] + f"\n\n... [TRUNCATED {len(output) - 4000} chars] ...\n\n" + output[-2000:]
+
             error = result.stderr.strip()
             if result.returncode != 0:
+                if len(error) > 4000:
+                    error = error[:2000] + f"\n\n... [TRUNCATED {len(error) - 4000} chars] ...\n\n" + error[-2000:]
                 return f"Exit code {result.returncode}\n{error}" if error else f"Exit code {result.returncode}"
-            return output[:4000] if output else "(no output)"
+            return output if output else "(no output)"
         except subprocess.TimeoutExpired:
             return f"TIMEOUT: Script exceeded {EXECUTE_TIMEOUT}s limit."

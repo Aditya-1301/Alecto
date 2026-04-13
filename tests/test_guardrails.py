@@ -87,6 +87,40 @@ class TestLoopDetector:
         with pytest.raises(AgentError, match="Loop detected"):
             ld(step)
 
+    def test_max_per_tool_fires_before_identical_check(self):
+        """Same tool name, different args each time — per-tool cap fires first."""
+        ld = LoopDetector(max_identical=5, max_per_tool=2)
+        ld(_FakeStep(tool_calls=[_FakeToolCall("run_shell", "cmd1")]))
+        ld(_FakeStep(tool_calls=[_FakeToolCall("run_shell", "cmd2")]))
+        with pytest.raises(AgentError, match="Tool overuse"):
+            ld(_FakeStep(tool_calls=[_FakeToolCall("run_shell", "cmd3")]))
+
+    def test_max_per_tool_independent_per_tool_name(self):
+        """Different tool names each have their own counter."""
+        ld = LoopDetector(max_identical=5, max_per_tool=2)
+        ld(_FakeStep(tool_calls=[_FakeToolCall("web_search", "q1")]))
+        ld(_FakeStep(tool_calls=[_FakeToolCall("run_shell", "c1")]))
+        ld(_FakeStep(tool_calls=[_FakeToolCall("web_search", "q2")]))  # web_search hits 2
+        # 3rd web_search should raise; run_shell is still at 1
+        with pytest.raises(AgentError, match="Tool overuse"):
+            ld(_FakeStep(tool_calls=[_FakeToolCall("web_search", "q3")]))
+
+    def test_max_per_tool_tool_name_path(self):
+        """Same cap applies when tool name is provided via tool_name attribute."""
+        ld = LoopDetector(max_identical=5, max_per_tool=2)
+        ld(_FakeStep(tool_name="run_shell", tool_arguments="a"))
+        ld(_FakeStep(tool_name="run_shell", tool_arguments="b"))
+        with pytest.raises(AgentError, match="Tool overuse"):
+            ld(_FakeStep(tool_name="run_shell", tool_arguments="c"))
+
+    def test_max_per_tool_default_allows_two_calls(self):
+        """With default max_per_tool=3, two calls to the same tool is fine."""
+        ld = LoopDetector()
+        ld(_FakeStep(tool_calls=[_FakeToolCall("web_search", "q1")]))
+        ld(_FakeStep(tool_calls=[_FakeToolCall("web_search", "q2")]))
+        # third would raise — but two is fine
+        # no assertion needed; absence of exception is the test
+
     def test_no_action_raises_agent_error(self):
         ld = LoopDetector(max_no_action=2)
         empty_step = _FakeStep()  # no tool_calls, no tool_name, not final

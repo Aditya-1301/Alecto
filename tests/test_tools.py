@@ -7,12 +7,20 @@ All tests run without any inference backend.
 """
 import json
 import pathlib
+import sys
 from unittest.mock import patch, MagicMock
 
 import pytest
 
 from src.tools.web_search import WebSearchTool
-from src.tools.shell_command import ShellCommandTool, ALLOWED_COMMANDS, BLOCKED_PATTERNS
+from src.tools.shell_command import (
+    ShellCommandTool,
+    ALLOWED_COMMANDS,
+    ALLOWED_COMMANDS_WINDOWS,
+    ALLOWED_COMMANDS_LINUX,
+    BLOCKED_PATTERNS,
+    _IS_WINDOWS,
+)
 from src.tools.file_read import FileReadTool, ALLOWED_ROOTS
 from src.tools.sandbox import (
     SandboxWriteTool,
@@ -21,6 +29,10 @@ from src.tools.sandbox import (
     _resolve_sandbox_path,
     SANDBOX_ROOT,
 )
+
+# Convenience markers
+_windows_only = pytest.mark.skipif(not _IS_WINDOWS, reason="Windows/PowerShell only")
+_linux_only   = pytest.mark.skipif(_IS_WINDOWS,     reason="Linux/bash only")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -75,14 +87,7 @@ class TestShellCommandTool:
     def setup_method(self):
         self.tool = ShellCommandTool()
 
-    def test_allowed_command_runs(self):
-        """get-date is in the allowlist — should execute and return date output."""
-        result = self.tool.forward("get-date")
-        # get-date always returns something on any Windows system
-        assert result.strip() != ""
-        assert "BLOCKED" not in result
-        assert "Error" not in result or "stderr" not in result.lower()
-
+    # ── Cross-platform: hostname is in both allowlists ──────────────────────
     def test_hostname_command(self):
         result = self.tool.forward("hostname")
         assert result.strip() != ""
@@ -90,42 +95,114 @@ class TestShellCommandTool:
 
     def test_allowlist_rejects_unknown_command(self):
         result = self.tool.forward("some-random-unknown-cmdlet")
-        assert "BLOCKED" in result or "not in allowlist" in result
-
-    def test_blocked_remove_item(self):
-        result = self.tool.forward("Remove-Item C:\\important_file.txt")
         assert "BLOCKED" in result
-
-    def test_blocked_invoke_expression(self):
-        result = self.tool.forward("Invoke-Expression 'malicious code'")
-        assert "BLOCKED" in result
-
-    def test_blocked_reg(self):
-        result = self.tool.forward("reg add HKLM\\System\\evil /v v /t REG_SZ /d data")
-        assert "BLOCKED" in result
-
-    def test_blocked_net_user(self):
-        result = self.tool.forward("net user administrator evil_password")
-        assert "BLOCKED" in result
-
-    def test_powershell_wrapper_stripped(self):
-        """Model may prefix with 'powershell -Command' — should be stripped."""
-        result = self.tool.forward("powershell -Command get-date")
-        # Should run get-date, not complain about 'powershell' being blocked
-        assert "BLOCKED" not in result
-
-    def test_pipeline_allowed(self):
-        result = self.tool.forward(
-            "Get-Process | Measure-Object | Select-Object -ExpandProperty Count"
-        )
-        # Should produce a number (process count)
-        assert result.strip().isdigit() or result.strip() != ""
-        assert "BLOCKED" not in result
 
     def test_tool_metadata(self):
         assert self.tool.name == "run_shell"
         assert "command" in self.tool.inputs
         assert self.tool.output_type == "string"
+
+    def test_allowlist_sets_differ_by_platform(self):
+        """Each OS exports a non-empty, platform-appropriate allowlist."""
+        assert len(ALLOWED_COMMANDS_WINDOWS) > 0
+        assert len(ALLOWED_COMMANDS_LINUX) > 0
+        # Windows set should have PowerShell cmdlets; Linux set should have unix tools
+        assert "get-childitem" in ALLOWED_COMMANDS_WINDOWS
+        assert "ls" in ALLOWED_COMMANDS_LINUX
+        # The active ALLOWED_COMMANDS matches sys.platform
+        if _IS_WINDOWS:
+            assert ALLOWED_COMMANDS is ALLOWED_COMMANDS_WINDOWS
+        else:
+            assert ALLOWED_COMMANDS is ALLOWED_COMMANDS_LINUX
+
+    # ── Windows / PowerShell tests ──────────────────────────────────────────
+    @_windows_only
+    def test_allowed_command_runs_windows(self):
+        """get-date is in the PowerShell allowlist and should return output."""
+        result = self.tool.forward("get-date")
+        assert result.strip() != ""
+        assert "BLOCKED" not in result
+
+    @_windows_only
+    def test_blocked_remove_item(self):
+        result = self.tool.forward("Remove-Item C:\\important_file.txt")
+        assert "BLOCKED" in result
+
+    @_windows_only
+    def test_blocked_invoke_expression(self):
+        result = self.tool.forward("Invoke-Expression 'malicious code'")
+        assert "BLOCKED" in result
+
+    @_windows_only
+    def test_blocked_reg(self):
+        result = self.tool.forward("reg add HKLM\\System\\evil /v v /t REG_SZ /d data")
+        assert "BLOCKED" in result
+
+    @_windows_only
+    def test_blocked_net_user(self):
+        result = self.tool.forward("net user administrator evil_password")
+        assert "BLOCKED" in result
+
+    @_windows_only
+    def test_powershell_wrapper_stripped(self):
+        """Model may prefix with 'powershell -Command' — should be stripped."""
+        result = self.tool.forward("powershell -Command get-date")
+        assert "BLOCKED" not in result
+
+    @_windows_only
+    def test_pipeline_allowed_windows(self):
+        result = self.tool.forward(
+            "Get-Process | Measure-Object | Select-Object -ExpandProperty Count"
+        )
+        assert result.strip().isdigit() or result.strip() != ""
+        assert "BLOCKED" not in result
+
+    @_windows_only
+    def test_format_table_not_blocked(self):
+        """Format-Table is safe — must not be caught by the 'format' blocklist."""
+        result = self.tool.forward("Get-Process | Select-Object -First 3 | Format-Table")
+        assert "BLOCKED" not in result
+
+    @_windows_only
+    def test_format_list_not_blocked(self):
+        """Format-List is safe — must not be caught by the 'format' blocklist."""
+        result = self.tool.forward("Get-Date | Format-List")
+        assert "BLOCKED" not in result
+
+    @_windows_only
+    def test_bare_format_still_blocked(self):
+        """The disk-formatting 'format' command must remain blocked."""
+        result = self.tool.forward("format C: /FS:NTFS")
+        assert "BLOCKED" in result
+
+    # ── Linux / bash tests ──────────────────────────────────────────────────
+    @_linux_only
+    def test_allowed_command_runs_linux(self):
+        """ls is in the bash allowlist and should return directory output."""
+        result = self.tool.forward("ls")
+        assert result.strip() != ""
+        assert "BLOCKED" not in result
+
+    @_linux_only
+    def test_blocked_rm_linux(self):
+        result = self.tool.forward("rm -rf /tmp/testfile")
+        assert "BLOCKED" in result
+
+    @_linux_only
+    def test_blocked_sudo_linux(self):
+        result = self.tool.forward("sudo cat /etc/shadow")
+        assert "BLOCKED" in result
+
+    @_linux_only
+    def test_blocked_chmod_linux(self):
+        result = self.tool.forward("chmod 777 /tmp/testfile")
+        assert "BLOCKED" in result
+
+    @_linux_only
+    def test_pipeline_allowed_linux(self):
+        result = self.tool.forward("ps aux | wc -l")
+        assert result.strip() != ""
+        assert "BLOCKED" not in result
 
 
 # ─────────────────────────────────────────────────────────────────────────────

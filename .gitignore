@@ -18,3 +18,4 @@ models/
 # Agent sandbox (runtime files)
 sandbox/
 deprecated/
+logs/
