@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.venv-linux
 
 # Local model artifacts
 models/
@@ -19,3 +20,5 @@ models/
 sandbox/
 deprecated/
 logs/
+llama.cpp/
+.env

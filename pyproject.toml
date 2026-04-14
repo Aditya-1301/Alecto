@@ -6,14 +6,17 @@ requires-python = ">=3.11"
 dependencies = [
     "ddgs>=9.13.0",
     "gguf>=0.18.0",
-    "gradio>=4.0",
     "huggingface-hub>=1.10.1",
     "openai>=2.31.0",
     "prompt-toolkit>=3.0",
+    "psutil>=5.9.0",
     "requests>=2.31.0",
     "rich>=13.0",
     "smolagents>=1.22.0",
 ]
+
+[project.optional-dependencies.gemini]
+google-genai = ["google-genai>=1.0"]
 
 [project.optional-dependencies]
 dev = [

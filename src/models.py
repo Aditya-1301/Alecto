@@ -1,7 +1,7 @@
 """Model configuration for XPU_Agents.
 
-Connects to Ollama via its native API with thinking disabled.
-Falls back to llama.cpp server if XPUAGENTS_BACKEND=llamacpp.
+Defaults to llama.cpp SYCL server for iGPU acceleration.
+Falls back to Ollama if XPUAGENTS_BACKEND=ollama.
 
 Supported model families:
   - Qwen3.5 (2B) — XML tool calling to avoid <think> grammar crash
@@ -14,11 +14,19 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import requests
 from smolagents import OpenAIServerModel, Tool
-from smolagents.models import ChatMessage, MessageRole, TokenUsage, get_tool_json_schema
+from smolagents.models import (
+    ChatMessage,
+    ChatMessageToolCall,
+    ChatMessageToolCallFunction,
+    MessageRole,
+    TokenUsage,
+    get_tool_json_schema,
+)
 
 # ── Model-family sampling defaults ────────────────────────────────────────────
 # Qwen3.5: official recommended non-thinking tool-calling params
@@ -60,15 +68,66 @@ LLAMA_CPP_BASE = "http://localhost:8080/v1"
 
 # Available Ollama model IDs.
 OLLAMA_MODELS = {
+    "qwen": "qwen3.5:2b",
+    "lfm": "lfm2.5-thinking:1.2b",
+    "gemma": "gemma4:e2b",
+    # Legacy aliases
+    "2b": "qwen3.5:2b",
     "qwen-2b": "qwen3.5:2b",
     "lfm-1.2b": "lfm2.5-thinking:1.2b",
     "gemma4-e2b": "gemma4:e2b",
-    # Legacy aliases
-    "2b": "qwen3.5:2b",
 }
 
 # Default model for the primary agent pipeline (2B for best quality)
 DEFAULT_MODEL_SIZE = "2b"
+
+
+# ── Plain-text → final_answer fallback ────────────────────────────────────────
+def _parse_tool_calls_with_fallback(message: ChatMessage, tool_name_key: str, tool_arguments_key: str) -> ChatMessage:
+    """parse_tool_calls that wraps bare text in a final_answer call.
+
+    Small models often produce a perfectly good answer as plain text instead of
+    calling the final_answer tool.  The default smolagents parse_tool_calls raises
+    AgentParsingError in that case, wasting a step.  This override:
+
+    1. Tries the standard JSON-in-text parse ({"name": ..., "arguments": ...}).
+    2. On failure, wraps the entire text content in a final_answer tool call so
+       the agent can finish normally.
+    """
+    message.role = MessageRole.ASSISTANT
+    if not message.tool_calls:
+        assert message.content is not None, "Message contains no content and no tool calls"
+        # Try standard parse first
+        try:
+            from smolagents.models import get_tool_call_from_text, parse_json_if_needed
+            message.tool_calls = [
+                get_tool_call_from_text(message.content, tool_name_key, tool_arguments_key)
+            ]
+            for tc in message.tool_calls:
+                tc.function.arguments = parse_json_if_needed(tc.function.arguments)
+            return message
+        except (ValueError, KeyError, IndexError):
+            pass
+        # Fallback: treat text as a direct answer
+        answer_text = message.content.strip()
+        if answer_text:
+            message.tool_calls = [
+                ChatMessageToolCall(
+                    id=str(uuid.uuid4()),
+                    type="function",
+                    function=ChatMessageToolCallFunction(
+                        name="final_answer",
+                        arguments={"answer": answer_text},
+                    ),
+                )
+            ]
+            return message
+    # If tool_calls already present, just parse arguments
+    for tc in (message.tool_calls or []):
+        from smolagents.models import parse_json_if_needed
+        tc.function.arguments = parse_json_if_needed(tc.function.arguments)
+    return message
+
 
 # ── Model family detection ────────────────────────────────────────────────────
 def _detect_family(model_id: str) -> str:
@@ -212,6 +271,9 @@ class OllamaModel(OpenAIServerModel):
                 output_tokens=completion_tokens,
             ),
         )
+
+    def parse_tool_calls(self, message: ChatMessage) -> ChatMessage:
+        return _parse_tool_calls_with_fallback(message, self.tool_name_key, self.tool_arguments_key)
 
     def get_run_metrics(self) -> dict:
         """Return aggregated metrics across all generate() calls since instantiation."""
@@ -602,10 +664,13 @@ class LlamaCppModel(OpenAIServerModel):
         prompt_tokens = usage.get("prompt_tokens", 0) or 0
         completion_tokens = usage.get("completion_tokens", 0) or 0
         wall_s = time.monotonic() - self._wall_start
+        timings = data.get("timings", {})
         self._call_metrics.append({
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "wall_s": wall_s,
+            "decode_tps": timings.get("predicted_per_second") or 0.0,
+            "prefill_tps": timings.get("prompt_per_second") or 0.0,
         })
         return ChatMessage.from_dict(
             {"role": msg.get("role", "assistant"), "content": final_content,
@@ -641,17 +706,176 @@ class LlamaCppModel(OpenAIServerModel):
         total_prompt = sum(m["prompt_tokens"] for m in self._call_metrics)
         total_completion = sum(m["completion_tokens"] for m in self._call_metrics)
         total_wall_s = sum(m["wall_s"] for m in self._call_metrics)
-        # Approximate decode tok/s from wall time (llama.cpp doesn't split prefill/decode in /v1)
-        avg_decode = total_completion / total_wall_s if total_wall_s else 0.0
+        # Weighted averages using server-reported timings from the `timings` field.
+        w_decode = sum(m["completion_tokens"] for m in self._call_metrics if m.get("decode_tps"))
+        avg_decode = (
+            sum(m["decode_tps"] * m["completion_tokens"] for m in self._call_metrics if m.get("decode_tps")) / w_decode
+            if w_decode else total_completion / total_wall_s if total_wall_s else 0.0
+        )
+        w_prefill = sum(m["prompt_tokens"] for m in self._call_metrics if m.get("prefill_tps"))
+        avg_prefill = (
+            sum(m["prefill_tps"] * m["prompt_tokens"] for m in self._call_metrics if m.get("prefill_tps")) / w_prefill
+            if w_prefill else None
+        )
         return {
             "calls": len(self._call_metrics),
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
             "decode_tps": avg_decode,
-            "prefill_tps": None,  # /v1/chat/completions doesn't report prefill timing separately
+            "prefill_tps": avg_prefill,
             "total_duration_s": total_wall_s,
             "thinking": "off (enable_thinking=false)",
             "thinking_tokens": 0,
+        }
+
+    def parse_tool_calls(self, message: ChatMessage) -> ChatMessage:
+        return _parse_tool_calls_with_fallback(message, self.tool_name_key, self.tool_arguments_key)
+
+
+# ── Gemini Flash via google-genai SDK ─────────────────────────────────────────
+
+class GeminiModel:
+    """Lightweight wrapper around Google Gemini Flash for the monitoring agent.
+
+    Uses the google-genai SDK.  Requires GOOGLE_API_KEY env var.
+    Implements the same interface as smolagents model classes (generate, parse_tool_calls).
+    """
+
+    def __init__(self, model_id: str = "gemini-2.0-flash-lite", **kwargs):
+        try:
+            from google import genai
+        except ImportError:
+            raise ImportError(
+                "google-genai is required for Gemini backend. Install with: pip install google-genai"
+            )
+        api_key = os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            raise ValueError("GOOGLE_API_KEY environment variable must be set for Gemini backend")
+        self.model_id = model_id
+        self._client = genai.Client(api_key=api_key)
+        self._call_metrics: list[dict] = []
+        self.tool_name_key = "name"
+        self.tool_arguments_key = "arguments"
+
+    def generate(
+        self,
+        messages: list,
+        stop_sequences: list[str] | None = None,
+        response_format=None,
+        tools_to_call_from: list[Tool] | None = None,
+        **kwargs,
+    ) -> ChatMessage:
+        from google.genai import types
+
+        # Convert smolagents messages to Gemini format
+        contents = []
+        system_text = None
+        for msg in messages:
+            if isinstance(msg, dict):
+                role = msg.get("role", "user")
+                content = msg.get("content", "")
+            else:
+                role = msg.role if hasattr(msg, "role") else "user"
+                content = msg.content if hasattr(msg, "content") else str(msg)
+
+            if isinstance(content, list):
+                parts = []
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") == "text":
+                        parts.append(p.get("text", ""))
+                    elif isinstance(p, str):
+                        parts.append(p)
+                content = "\n".join(parts)
+
+            role_str = str(role).lower().replace("messagerol.", "").replace("messagerole.", "")
+            if "system" in role_str:
+                system_text = content
+            elif "assistant" in role_str:
+                contents.append(types.Content(role="model", parts=[types.Part(text=content or "")]))
+            else:
+                contents.append(types.Content(role="user", parts=[types.Part(text=content or "")]))
+
+        # Build tool declarations for Gemini
+        gemini_tools = None
+        if tools_to_call_from:
+            func_decls = []
+            for tool in tools_to_call_from:
+                schema = get_tool_json_schema(tool)
+                fn = schema.get("function", schema)
+                params = fn.get("parameters", {})
+                func_decls.append(types.FunctionDeclaration(
+                    name=fn.get("name", tool.name),
+                    description=fn.get("description", ""),
+                    parameters=params if params else None,
+                ))
+            gemini_tools = [types.Tool(function_declarations=func_decls)]
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_text,
+            tools=gemini_tools,
+            temperature=kwargs.get("temperature", 0.7),
+            max_output_tokens=kwargs.get("max_tokens", 1024),
+        )
+        if stop_sequences:
+            config.stop_sequences = stop_sequences
+
+        t0 = time.monotonic()
+        response = self._client.models.generate_content(
+            model=self.model_id,
+            contents=contents,
+            config=config,
+        )
+        wall_s = time.monotonic() - t0
+
+        # Parse response
+        text_parts = []
+        tool_calls = None
+        if response.candidates:
+            candidate = response.candidates[0]
+            for part in candidate.content.parts:
+                if part.text:
+                    text_parts.append(part.text)
+                if hasattr(part, "function_call") and part.function_call:
+                    fc = part.function_call
+                    if tool_calls is None:
+                        tool_calls = []
+                    tool_calls.append({
+                        "id": f"call_{len(tool_calls)}",
+                        "type": "function",
+                        "function": {
+                            "name": fc.name,
+                            "arguments": json.dumps(dict(fc.args)) if fc.args else "{}",
+                        },
+                    })
+
+        content_text = "\n".join(text_parts) if text_parts else None
+        usage = response.usage_metadata if hasattr(response, "usage_metadata") else None
+        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+        completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
+
+        self._call_metrics.append({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "wall_s": wall_s,
+        })
+
+        return ChatMessage.from_dict(
+            {"role": "assistant", "content": content_text, "tool_calls": tool_calls},
+            raw={"model": self.model_id},
+            token_usage=TokenUsage(input_tokens=prompt_tokens, output_tokens=completion_tokens),
+        )
+
+    def parse_tool_calls(self, message: ChatMessage) -> ChatMessage:
+        return _parse_tool_calls_with_fallback(message, self.tool_name_key, self.tool_arguments_key)
+
+    def get_run_metrics(self) -> dict:
+        if not self._call_metrics:
+            return {}
+        return {
+            "calls": len(self._call_metrics),
+            "prompt_tokens": sum(m["prompt_tokens"] for m in self._call_metrics),
+            "completion_tokens": sum(m["completion_tokens"] for m in self._call_metrics),
+            "total_duration_s": sum(m["wall_s"] for m in self._call_metrics),
         }
 
 
@@ -660,16 +884,21 @@ def get_model(
     api_base: str | None = None,
     backend: str | None = None,
     **kwargs,
-) -> OllamaModel | OpenAIServerModel:
+) -> OllamaModel | OpenAIServerModel | GeminiModel:
     """Create a model pointing at the local inference server.
 
     model_size can be:
       Qwen3.5: "2b", "qwen-2b"
       LFM2.5:  "lfm-1.2b"
       Gemma 4: "gemma4-e2b"
+    backend can be: "ollama", "llamacpp", "gemini"
     """
     if backend is None:
-        backend = os.environ.get("XPUAGENTS_BACKEND", "ollama").lower()
+        backend = os.environ.get("XPUAGENTS_BACKEND", "llamacpp").lower()
+
+    if backend == "gemini":
+        gemini_model = model_size if "/" in model_size or "gemini" in model_size else "gemini-2.0-flash-lite"
+        return GeminiModel(model_id=gemini_model, **kwargs)
 
     # Pick sampling defaults based on model family
     family = _detect_family(model_size)
@@ -702,11 +931,14 @@ def get_model(
 # llama.cpp GGUF filenames — server returns the filename as model_id
 LLAMACPP_GGUF_NAMES = {
     # Qwen3.5 (lmstudio-community HuggingFace GGUFs)
+    "qwen": "Qwen3.5-2B-Q4_K_M.gguf",
     "2b": "Qwen3.5-2B-Q4_K_M.gguf",
     "qwen-2b": "Qwen3.5-2B-Q4_K_M.gguf",
     # LFM2.5 (LiquidAI official GGUF — LiquidAI/LFM2.5-1.2B-Instruct-GGUF)
+    "lfm": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
     "lfm-1.2b": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
     # Gemma 4 E2B (bartowski/google_gemma-4-E2B-it-GGUF)
+    "gemma": "gemma-4-E2B-it-Q4_K_M.gguf",
     "gemma4-e2b": "gemma-4-E2B-it-Q4_K_M.gguf",
 }
 

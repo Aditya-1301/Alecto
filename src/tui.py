@@ -15,11 +15,11 @@ Features:
 
 Launch:
     python -m src.agent_core --tui
-    python -m src.agent_core --tui --backend ollama --model-size 2b
+    python -m src.agent_core --tui --backend ollama --model-size qwen
 
 Slash commands (type inside the TUI):
     /help                   Show this command reference
-    /model <size>           Switch model  (2b | lfm-1.2b | gemma4-e2b)
+    /model <size>           Switch model  (qwen | lfm | gemma)
     /backend <name>         Switch backend  (ollama | llamacpp)
     /status                 Show current backend / model / feature flags
     /websearch on|off       Toggle web-search tool
@@ -66,6 +66,7 @@ class TUIState:
     web_search: bool = False  # Off by default — 2B models confuse local vs web queries
     sandbox: bool = True
     profile: str = "default"
+    debug: bool = False  # When True, show raw model output on every step
 
 
 # ─── Spinner ──────────────────────────────────────────────────────────────────
@@ -195,11 +196,12 @@ _HELP_TEXT = """\
 | Command | Description |
 |---------|-------------|
 | `/help` | Show this reference |
-| `/model <size>` | Switch model: **2b**, **lfm-1.2b**, **gemma4-e2b** |
+| `/model <size>` | Switch model: **qwen**, **lfm**, **gemma** |
 | `/backend <name>` | Switch backend: **ollama**, **llamacpp** |
 | `/status` | Show backend, model, and feature flags |
 | `/websearch on\|off` | Toggle web-search tool |
 | `/sandbox on\|off` | Toggle sandbox (file write / execute) tools |
+| `/debug on\|off` | Show raw model output on every step (always on for parse errors) |
 | `/clear` | Clear the screen |
 | `exit` · `quit` · `/quit` | Exit the TUI |
 
@@ -314,7 +316,7 @@ def _expand_file_refs(text: str) -> tuple[str, list[str]]:
 
 # ─── Slash command handling ────────────────────────────────────────────────────
 
-_VALID_MODELS = ("2b", "lfm-1.2b", "gemma4-e2b", "qwen-2b")
+_VALID_MODELS = ("qwen", "lfm", "gemma")
 _VALID_BACKENDS = ("ollama", "llamacpp")
 
 
@@ -386,6 +388,17 @@ def _handle_command(raw: str, state: TUIState) -> bool:
         state.sandbox = flag
         console.print(f"  [green]Sandbox → {'on' if flag else 'off'}[/green]")
 
+    elif cmd == "debug":
+        if not args:
+            flag = not state.debug
+        else:
+            flag = args[0].lower() in ("on", "1", "true", "yes", "enable")
+        state.debug = flag
+        console.print(
+            f"  [green]Debug → {'on' if flag else 'off'}[/green]"
+            + ("  [dim](raw model output shown on every step)[/dim]" if flag else "")
+        )
+
     else:
         console.print(f"[yellow]Unknown command '/{cmd}'. Type /help to see available commands.[/yellow]")
 
@@ -409,6 +422,9 @@ class TUIStepRenderer:
     over what appears on screen — no 'New run' box, no repeated question.
     """
 
+    def __init__(self, debug: bool = False):
+        self.debug = debug
+
     def __call__(self, step, **kwargs) -> None:
         step_num = getattr(step, "step_number", "?")
         tool_calls = getattr(step, "tool_calls", None) or []
@@ -417,6 +433,26 @@ class TUIStepRenderer:
         timing = getattr(step, "timing", None)
         token_usage = getattr(step, "token_usage", None)
         is_final = getattr(step, "is_final_answer", False)
+        # For ToolCallingAgent, model_output is list[dict] (parsed tool calls) on
+        # success, or a raw string on parse failure.  model_output_message.content
+        # always has the raw text the model produced — use that for debug display.
+        model_output_msg = getattr(step, "model_output_message", None)
+        raw_text = None
+        if model_output_msg is not None:
+            raw_text = getattr(model_output_msg, "content", None)
+            # When content is empty (e.g. Ollama tool calls), show the raw API response
+            if not raw_text and model_output_msg is not None:
+                raw_obj = getattr(model_output_msg, "raw", None)
+                if raw_obj:
+                    try:
+                        raw_text = json.dumps(raw_obj, indent=2, default=str)
+                    except Exception:
+                        raw_text = str(raw_obj)
+        # Fallback: model_output is a string when parsing failed
+        if raw_text is None:
+            mo = getattr(step, "model_output", None)
+            if isinstance(mo, str):
+                raw_text = mo
 
         if is_final:
             return  # Answer panel is shown by run_tui() itself
@@ -463,6 +499,20 @@ class TUIStepRenderer:
             root = error
             while getattr(root, '__cause__', None) is not None:
                 root = root.__cause__
+            # Always show raw output on parse errors so misbehaving responses can be debugged.
+            is_parse_error = "parsing" in type(root).__name__.lower() or "parsing" in str(type(error).__name__).lower()
+            if raw_text and (self.debug or is_parse_error):
+                display = raw_text.strip()
+                if len(display) > 2000:
+                    display = display[:2000] + "…"
+                console.print(
+                    Panel(
+                        display,
+                        title="[dim yellow]Raw model output[/dim yellow]",
+                        border_style="yellow",
+                        expand=False,
+                    )
+                )
             console.print(Panel(
                 f"[red]{type(root).__name__}: {root}[/red]",
                 title="[dim red]Error[/dim red]",
@@ -470,6 +520,19 @@ class TUIStepRenderer:
                 expand=False,
             ))
         elif observations is not None:
+            # Show raw model output in debug mode (no error case)
+            if self.debug and raw_text:
+                display = raw_text.strip()
+                if len(display) > 2000:
+                    display = display[:2000] + "…"
+                console.print(
+                    Panel(
+                        display,
+                        title="[dim yellow]Raw model output[/dim yellow]",
+                        border_style="yellow",
+                        expand=False,
+                    )
+                )
             obs = str(observations)
             if len(obs) > 600:
                 obs = obs[:600] + "…"
@@ -633,7 +696,7 @@ def run_tui(
                 enable_web_search=state.web_search,
                 enable_sandbox=state.sandbox,
                 verbosity_level=0,
-                extra_step_callbacks=[TUIStepRenderer()],
+                extra_step_callbacks=[TUIStepRenderer(debug=state.debug)],
                 logger=_silent_logger(),
             )
             # ── Dynamic step limit (pre-flight, before patching the model) ──
@@ -678,10 +741,63 @@ def run_tui(
             root = exc
             while getattr(root, '__cause__', None) is not None:
                 root = root.__cause__
-            console.print(
-                Panel(
-                    f"[red]{type(root).__name__}: {root}[/red]",
-                    title="[red]Error[/red]",
-                    border_style="red",
-                )
+
+            # On forced-stop errors (tool overuse, loop detection) collect the
+            # observations already gathered and try to synthesize a final answer.
+            from smolagents.utils import AgentError
+            from smolagents.models import ChatMessage, MessageRole
+            forced_stop = isinstance(exc, AgentError) and (
+                "Forcing stop" in str(exc) or "Loop detected" in str(exc)
             )
+            synthesized = False
+            if forced_stop and hasattr(agent, "_step_collector"):
+                obs_parts = [
+                    step.observations
+                    for step in agent._step_collector.steps
+                    if getattr(step, "observations", None)
+                ]
+                if obs_parts:
+                    observations_text = "\n\n".join(obs_parts)
+                    display_text = observations_text  # fallback if synthesis fails
+                    synth_error = None
+                    try:
+                        synth_messages = [
+                            ChatMessage(
+                                role=MessageRole.USER,
+                                content=(
+                                    f"Task: {task}\n\n"
+                                    f"Observations:\n{observations_text}\n\n"
+                                    f"Answer the task using only the observations above. "
+                                    f"Reply in plain text. Do not call any tools."
+                                ),
+                            )
+                        ]
+                        synth_response = agent.model.generate(synth_messages)
+                        content = (synth_response.content or "").strip()
+                        if content:
+                            display_text = content
+                    except Exception as synth_exc:
+                        synth_error = synth_exc
+                    console.print()
+                    console.print(
+                        Panel(
+                            Markdown(display_text),
+                            title="[bold green]Answer[/bold green]",
+                            border_style="green",
+                        )
+                    )
+                    if synth_error:
+                        console.print(f"[dim yellow]  (synthesis failed: {synth_error})[/dim yellow]")
+                    metrics = _metrics_text(agent.model, state.backend)
+                    if metrics:
+                        console.print(metrics)
+                    synthesized = True
+
+            if not synthesized:
+                console.print(
+                    Panel(
+                        f"[red]{type(root).__name__}: {root}[/red]",
+                        title="[red]Error[/red]",
+                        border_style="red",
+                    )
+                )

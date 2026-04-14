@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 setlocal enabledelayedexpansion
 REM ============================================================
 REM  XPU_Agents — unified launcher
@@ -61,7 +62,8 @@ if not exist "%MODEL%" (
 
 REM ── Create logs directory ────────────────────────────────────
 if not exist "%PROJECT%\logs" mkdir "%PROJECT%\logs"
-set SERVER_LOG=%PROJECT%\logs\server.log
+REM Use a separate log file from xpu.sh to avoid WSL/Windows file-lock conflicts.
+set SERVER_LOG=%PROJECT%\logs\server-win.log
 
 REM ── 1. Parse subcommand (first positional arg) ───────────────
 set MODE=tui
@@ -139,22 +141,22 @@ REM ── 4. SYCL / Level Zero environment ────────────
 set ONEAPI_DEVICE_SELECTOR=level_zero:0
 set ZES_ENABLE_SYSMAN=1
 set UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1
-set SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=0
+set SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1
 set SYCL_CACHE_PERSISTENT=1
 
 REM ── 5. Reasoning flag (thinking mode off by default) ─────────
-set REASONING=--reasoning-format none
+set REASONING=--reasoning-format none --reasoning-budget 0
 if defined THINK_FLAG set REASONING=
 
 REM ── 6. Server-only mode: occupy the current window ───────────
 if /i "%MODE%"=="server" (
     echo  Starting XPU_Agents server ^(press Ctrl+C to stop^)...
     echo  Model : %MODEL%
-    echo  Context: 65536 tokens   Flash-attention: ON
+    echo  Context: 8192 tokens    Flash-attention: ON
     if defined THINK_FLAG (echo  Thinking: ON) else (echo  Thinking: OFF)
     echo.
     "%LLAMA_BIN%\llama-server.exe" ^
-      -m "%MODEL%" -ngl 99 -c 65536 -np 1 ^
+      -m "%MODEL%" -ngl 99 -c 8192 -np 1 ^
       --flash-attn on --no-warmup ^
       --no-cache-prompt --cache-reuse 0 ^
       -ctk q8_0 -ctv q8_0 ^
@@ -168,6 +170,13 @@ REM ── 7. TUI / web: start server in background (with log) ─────
 REM  Kill any stale server from a previous session so port 8080 and the
 REM  log file are free before we write headers and start a fresh process.
 taskkill /F /IM llama-server.exe >nul 2>&1
+REM  Kill any WSL/Linux llama-server, but only if Ubuntu is already running
+REM  (avoids a 15-30s cold WSL startup freeze).
+for /f "tokens=*" %%s in ('wsl --list --running 2^>nul') do (
+    echo %%s | find /I "Ubuntu" >nul 2>&1 && (
+        wsl -d Ubuntu -- bash -c "pkill -f llama-server 2>/dev/null" >nul 2>&1
+    )
+)
 timeout /t 1 /nobreak >nul
 
 echo  Starting XPU_Agents server in background...
@@ -176,11 +185,11 @@ echo.
 echo. >> "%SERVER_LOG%"
 echo ====== XPU_Agents server start %DATE% %TIME% ====== >> "%SERVER_LOG%"
 echo  Model   : %MODEL% >> "%SERVER_LOG%"
-echo  Context : 65536 tokens >> "%SERVER_LOG%"
+echo  Context : 8192 tokens >> "%SERVER_LOG%"
 if defined THINK_FLAG (echo  Thinking: ON >> "%SERVER_LOG%") else (echo  Thinking: OFF >> "%SERVER_LOG%")
 echo. >> "%SERVER_LOG%"
 
-start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 65536 -np 1 --flash-attn on --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
+start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 8192 -np 1 --flash-attn on --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
 
 REM ── 8. Poll /health until server is ready ────────────────────
 echo  Waiting for server to be ready...
@@ -191,9 +200,9 @@ if %WAIT_COUNT% gtr 60 (
     echo.
     echo  ERROR: Server did not become ready within 2 minutes.
     echo  Last server output:
-    echo  ─────────────────────────────────────────────────────────
+    echo  ---------------------------------------------------------
     powershell -NoProfile -Command "if (Test-Path '%SERVER_LOG%') { Get-Content '%SERVER_LOG%' -Tail 30 } else { Write-Host '  (no log file found)' }"
-    echo  ─────────────────────────────────────────────────────────
+    echo  ---------------------------------------------------------
     echo  Full log: %SERVER_LOG%
     echo.
     echo  Launching client anyway ^(it will report an error if server is unreachable^).
@@ -206,9 +215,9 @@ if !PROC_CHECK!==0 (
     if errorlevel 1 (
         echo.
         echo  ERROR: llama-server.exe has already exited. Check the log:
-        echo  ─────────────────────────────────────────────────────────
+        echo  ---------------------------------------------------------
         powershell -NoProfile -Command "if (Test-Path '%SERVER_LOG%') { Get-Content '%SERVER_LOG%' -Tail 30 } else { Write-Host '  (no log file found)' }"
-        echo  ─────────────────────────────────────────────────────────
+        echo  ---------------------------------------------------------
         echo  Full log: %SERVER_LOG%
         goto :restore_tdr
     )

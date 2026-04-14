@@ -12,7 +12,7 @@ import sys
 from smolagents import ToolCallingAgent
 
 from src.models import get_model
-from src.prompts import TOOL_CALL_SYSTEM_PROMPT
+from src.prompts import TOOL_CALL_SYSTEM_PROMPT, MONITOR_SYSTEM_PROMPT
 from src.guardrails import check_answer_not_empty, LoopDetector, StepCollector
 from src.tools.web_search import WebSearchTool
 from src.tools.shell_command import ShellCommandTool
@@ -105,6 +105,47 @@ def build_agent(
     return agent
 
 
+# ── Monitor agent builder ────────────────────────────────────────────────────
+
+def build_monitor_agent(
+    model_size: str | None = None,
+    backend: str | None = None,
+    ntfy_topic: str = "xpu-monitor",
+    ntfy_server: str = "https://ntfy.sh",
+    reports_dir: str = "reports",
+    verbosity_level: int = 0,
+) -> ToolCallingAgent:
+    """Build an agent specialised for process monitoring.
+
+    Tools: send_notification + write_report (+ web_search for optional lookups).
+    """
+    from src.tools.notification import NotificationTool
+    from src.tools.report import ReportWriterTool
+
+    model = get_model(model_size=model_size or "2b", backend=backend)
+
+    tools = [
+        NotificationTool(topic=ntfy_topic, server=ntfy_server),
+        ReportWriterTool(reports_dir=reports_dir),
+    ]
+
+    loop_detector = LoopDetector(max_identical=2, max_no_action=2, max_per_tool=3)
+    step_collector = StepCollector()
+
+    agent = ToolCallingAgent(
+        tools=tools,
+        model=model,
+        instructions=MONITOR_SYSTEM_PROMPT,
+        max_steps=4,
+        planning_interval=None,
+        final_answer_checks=[check_answer_not_empty],
+        step_callbacks=[loop_detector, step_collector],
+        verbosity_level=verbosity_level,
+    )
+    agent._step_collector = step_collector
+    return agent
+
+
 # ── Dynamic difficulty classification ────────────────────────────────────────
 
 _DIFFICULTY_CLASSIFY_PROMPT = """\
@@ -183,18 +224,106 @@ def interactive(agent: ToolCallingAgent):
 
 def main():
     parser = argparse.ArgumentParser(description="XPU_Agents — Local multi-agent system")
+    subparsers = parser.add_subparsers(dest="command")
+
+    # ── monitor subcommand ────────────────────────────────────────────────
+    mon_parser = subparsers.add_parser("monitor", help="Monitor a process and send notifications")
+    mon_group = mon_parser.add_mutually_exclusive_group(required=True)
+    mon_group.add_argument("--launch", nargs=argparse.REMAINDER, help="Command to launch and monitor")
+    mon_group.add_argument("--pid", type=int, help="PID of an existing process to attach to")
+    mon_group.add_argument("--name", type=str, help="Process name to find and attach to")
+    mon_parser.add_argument("--interval", type=float, default=10.0, help="Polling interval in seconds (default: 10)")
+    mon_parser.add_argument("--log", action="append", default=[], help="Log file path to watch (repeatable)")
+    mon_parser.add_argument("--watch-dir", action="append", default=[], help="Directory to monitor for disk usage (repeatable)")
+    mon_parser.add_argument("--keyword", action="append", default=[], help="Watch keyword in logs (repeatable)")
+    mon_parser.add_argument("--storage-threshold", type=float, default=90.0, help="Disk usage %% alert threshold (default: 90)")
+    mon_parser.add_argument("--max-duration", type=float, default=None, help="Max expected duration in seconds")
+    mon_parser.add_argument("--expected-output", action="append", default=[], help="Expected output file (repeatable)")
+    mon_parser.add_argument("--ntfy-topic", default="xpu-monitor", help="ntfy.sh topic (default: xpu-monitor)")
+    mon_parser.add_argument("--ntfy-server", default="https://ntfy.sh", help="ntfy server URL")
+    mon_parser.add_argument("--reports-dir", default="reports", help="Report output directory (default: reports)")
+    mon_parser.add_argument("--model-size", "-m", default=None, help="Model: 2b, lfm-1.2b, gemma4-e2b, gemini")
+    mon_parser.add_argument("--backend", "-b", default=None, help="Backend: ollama, llamacpp, or gemini")
+
+    # ── default (chat) subcommand — preserve existing behaviour ───────────
     parser.add_argument("task", nargs="?", help="Task to execute (omit for TUI)")
     parser.add_argument("--tui", "-t", action="store_true", help="Launch TUI (default when no task given)")
     parser.add_argument("--interactive", "-i", action="store_true", help="Simple REPL mode (no rich rendering)")
     parser.add_argument("--web", "-w", action="store_true", help="Launch Gradio web UI")
-    parser.add_argument("--model-size", "-m", default=None, help="Model: 0.8b, 2b, 4b, lfm-1.2b")
-    parser.add_argument("--backend", "-b", default=None, help="Backend: ollama or llamacpp")
+    parser.add_argument("--model-size", "-m", default=None, dest="model_size", help="Model: 0.8b, 2b, 4b, lfm-1.2b")
+    parser.add_argument("--backend", "-b", default=None, dest="backend", help="Backend: ollama or llamacpp")
     parser.add_argument("--port", "-p", type=int, default=7860, help="Web UI port (default: 7860)")
     parser.add_argument("--profile", default="default", help="Specialization profile: default, sysadmin, developer, researcher")
     parser.add_argument("--no-web-search", action="store_true", help="Disable web search tool")
     parser.add_argument("--no-sandbox", action="store_true", help="Disable sandbox tools")
     args = parser.parse_args()
 
+    # ── monitor mode ──────────────────────────────────────────────────────
+    if args.command == "monitor":
+        import logging
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+        from src.event_detector import Event, Severity
+        from src.monitor import ProcessMonitor
+
+        agent = build_monitor_agent(
+            model_size=args.model_size,
+            backend=args.backend,
+            ntfy_topic=args.ntfy_topic,
+            ntfy_server=args.ntfy_server,
+            reports_dir=args.reports_dir,
+        )
+
+        def on_events(events: list[Event], state, log_summary, storage):
+            """Callback: when WARNING+ events fire, invoke the LLM agent."""
+            max_severity = max(e.severity for e in events)
+            if max_severity < Severity.WARNING and not any(
+                e.severity in (Severity.SUCCESS, Severity.PARTIAL) for e in events
+            ):
+                return  # INFO-only cycle, skip LLM
+
+            # Build observation text for the agent
+            obs_parts = [f"Process: {state.command} (PID {state.pid})"]
+            obs_parts.append(f"Elapsed: {state.elapsed_s:.0f}s, CPU: {state.cpu_pct:.1f}%, RSS: {(state.rss_bytes or 0) / 1e6:.1f}MB")
+            if state.process_exited:
+                obs_parts.append(f"EXITED with code {state.exit_code}")
+            obs_parts.append("")
+            obs_parts.append("Events:")
+            for e in events:
+                obs_parts.append(f"  [{e.severity.name}] {e.event_type.value}: {e.message}")
+            obs_parts.append("")
+            obs_parts.append(log_summary.for_llm())
+            if storage:
+                obs_parts.append(f"\nStorage: {storage.path} — {storage.usage_pct:.1f}% used, {storage.free_bytes / 1e9:.1f}GB free")
+
+            observation = "\n".join(obs_parts)
+            try:
+                agent.run(observation)
+            except Exception as exc:
+                logging.getLogger(__name__).error("Agent run failed: %s", exc)
+
+        monitor_kwargs = dict(
+            interval_s=args.interval,
+            log_paths=args.log or None,
+            watch_dirs=args.watch_dir or None,
+            watch_keywords=args.keyword or None,
+            storage_threshold_pct=args.storage_threshold,
+            max_duration_s=args.max_duration,
+            expected_outputs=args.expected_output or None,
+            on_events=on_events,
+        )
+
+        if args.launch:
+            pm = ProcessMonitor.launch(args.launch, **monitor_kwargs)
+        elif args.pid:
+            pm = ProcessMonitor.attach(pid=args.pid, **monitor_kwargs)
+        else:
+            pm = ProcessMonitor.attach(name=args.name, **monitor_kwargs)
+
+        pm.run()
+        return
+
+    # ── original chat modes ───────────────────────────────────────────────
     web_search = not args.no_web_search
     sandbox = not args.no_sandbox
     model_size = args.model_size or "2b"

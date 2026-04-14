@@ -45,7 +45,19 @@ PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Derived paths ────────────────────────────────────────────
 LOGS_DIR="${PROJECT}/logs"
-export SERVER_LOG="${LOGS_DIR}/server.log"
+# Use a separate log file from xpu.bat to avoid WSL/Windows file-lock conflicts.
+export SERVER_LOG="${LOGS_DIR}/server-linux.log"
+
+# ── Linux-specific venv ───────────────────────────────────────
+# The Windows .venv (Scripts/*.exe) is not usable in WSL/Linux.
+# Point uv at a separate Linux venv so the two environments coexist.
+export UV_PROJECT_ENVIRONMENT="${PROJECT}/.venv-linux"
+if [[ ! -f "${UV_PROJECT_ENVIRONMENT}/bin/python" ]]; then
+    echo "  Creating Linux virtual environment (.venv-linux) ..."
+    uv sync --project "${PROJECT}"
+    echo "  Done."
+    echo ""
+fi
 
 # Export for Python auto-restart support
 export LLAMA_SERVER
@@ -116,12 +128,16 @@ if [[ "${MODE}" == "server" ]]; then
         echo "  Thinking: OFF"
     fi
     echo ""
+    GPU_FLAGS=()
+    if [[ "${NGL}" -gt 0 ]]; then
+        GPU_FLAGS=(-sm none -mg 0)
+    fi
     exec "${LLAMA_SERVER}" \
         -m "${MODEL}" -ngl "${NGL}" -c 65536 -np 1 \
         --flash-attn on --no-warmup \
         --no-cache-prompt --cache-reuse 0 \
         -ctk q8_0 -ctv q8_0 \
-        --mmap -sm none -mg 0 \
+        --mmap "${GPU_FLAGS[@]}" \
         --host 0.0.0.0 --port 8080 \
         --jinja ${REASONING} --timeout 120
 fi
@@ -148,12 +164,16 @@ echo ""
     echo ""
 } >> "${SERVER_LOG}"
 
+BG_GPU_FLAGS=()
+if [[ "${NGL}" -gt 0 ]]; then
+    BG_GPU_FLAGS=(-sm none -mg 0)
+fi
 "${LLAMA_SERVER}" \
     -m "${MODEL}" -ngl "${NGL}" -c 65536 -np 1 \
     --flash-attn on --no-warmup \
     --no-cache-prompt --cache-reuse 0 \
     -ctk q8_0 -ctv q8_0 \
-    --mmap -sm none -mg 0 \
+    --mmap "${BG_GPU_FLAGS[@]}" \
     --host 0.0.0.0 --port 8080 \
     --jinja ${REASONING} --timeout 120 \
     >> "${SERVER_LOG}" 2>&1 &
