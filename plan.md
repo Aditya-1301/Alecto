@@ -12,11 +12,9 @@ Out of scope: chat UI flows, web UI flows, and Ollama runtime backend support.
 
 ## Status Snapshot
 
-Completed: monitor-only CLI path, fallback chain, audit trail, event coalescing, optional dashboard, and launcher monitor/server/help behavior.
+Completed: monitor-only CLI path, fallback chain, audit trail, event coalescing, optional dashboard, launcher monitor/server/help behavior, and documentation sync (README, control_flow, requirements.txt).
 
-In progress: documentation consistency and smoke validation after doc updates.
-
-Pending: full monitor-focused test sweep and follow-up fixes where required.
+In progress: full monitor-focused test sweep and follow-up fixes where required.
 
 ## Execution Steps
 

@@ -18,7 +18,7 @@ One workflow: start or attach to a process → detect notable events → generat
 
 ## Control Flow
 
-### 1. Launcher (`xpu.bat` / `xpu.sh`)
+### 1. Launcher (`xpu.bat`)
 
 ```
 xpu monitor --launch python script.py
@@ -283,20 +283,20 @@ The LLM is prompted to return a single response in this exact format:
 ===REPORT===
 ## Executive Summary
 ...
-## Process State
+## What Happened (Timeline)
 ...
-## Key Events
+## Evidence
 ...
-## Log Analysis
+## Likely Root Cause
 ...
-## Resource Usage
+## Impact
 ...
-## Timeline
+## Recommended Actions (Next 15 Minutes)
 ...
-## Recommended Actions
+## Follow-up Prevention
 ...
 ===NOTIFICATION===
-One-line brief, max 150 chars, no process name or severity prefix
+One-line brief, max 250 chars, no process name or severity prefix
 ===END===
 ```
 
@@ -336,6 +336,7 @@ Located in `tests/workloads/`:
 
 | Workload | What it simulates |
 |---|---|
+| `clean_success.py` | Quick clean exit (smoke test baseline) |
 | `slow_success.py` | Long-running job, clean exit |
 | `slow_failure.py` | Long-running job, non-zero exit |
 | `oom_crash.py` | Memory allocation failure |
@@ -344,6 +345,10 @@ Located in `tests/workloads/`:
 | `subprocess_spawner.py` | Spawns unexpected child processes |
 | `network_caller.py` | Makes outbound network connections |
 | `missing_output.py` | Expected output file never written |
+| `disk_filler.py` | Fills disk to trigger storage threshold |
+| `long_logger.py` | Continuous log output with errors/warnings |
+| `sort_large.py` | CPU/memory-intensive sorting workload |
+| `train_xgboost.py` | XGBoost training simulation |
 
 ---
 
@@ -370,7 +375,7 @@ For remote llama.cpp, set `LLAMA_CPP_BASE` env var to the server address. For cl
 | Output | Path |
 |---|---|
 | Markdown reports | `reports/<process_name>/<name>_<timestamp>_<SEVERITY>.md` |
-| Audit JSONL | `logs/agent_trace_<timestamp>.jsonl` |
+| Audit JSONL | `logs/audit_trail.jsonl` |
 | Server log (Windows) | `logs/server-win.log` |
 
 ---

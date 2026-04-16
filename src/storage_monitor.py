@@ -60,23 +60,12 @@ class StorageMonitor:
     # ── Internals ─────────────────────────────────────────────────────────
 
     def _poll_path(self, path: str, now: float) -> StorageState:
+        import shutil
         try:
-            stat = os.statvfs(path) if hasattr(os, "statvfs") else None
-        except (OSError, AttributeError):
-            stat = None
-
-        # Windows: os.statvfs doesn't exist; use shutil.disk_usage
-        if stat is None:
-            import shutil
-            try:
-                du = shutil.disk_usage(path)
-                total, used, free = du.total, du.used, du.free
-            except (OSError, FileNotFoundError):
-                return StorageState(path=path)
-        else:
-            total = stat.f_frsize * stat.f_blocks
-            free = stat.f_frsize * stat.f_bavail
-            used = total - free
+            du = shutil.disk_usage(path)
+            total, used, free = du.total, du.used, du.free
+        except (OSError, FileNotFoundError):
+            return StorageState(path=path)
 
         usage_pct = (used / total * 100) if total > 0 else 0.0
 

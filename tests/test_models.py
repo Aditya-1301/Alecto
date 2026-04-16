@@ -1,4 +1,4 @@
-"""Unit tests for the new minimal src.models (no smolagents)."""
+"""Unit tests for src.models (LlamaCppHandle + GeminiModel)."""
 
 from __future__ import annotations
 

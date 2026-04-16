@@ -125,7 +125,6 @@ class ProcessMonitor:
         allowed_child_names: list[str] | None = None,
         allow_any_child: bool = False,
         on_events: "callable | None" = None,
-        on_poll: "callable | None" = None,
     ):
         # Process tracking
         self._proc = proc  # only set in launch mode
@@ -158,8 +157,6 @@ class ProcessMonitor:
 
         # Callback invoked with (list[Event], MonitorState, LogSummary, StorageState)
         self._on_events = on_events
-        # Callback invoked every poll cycle: (MonitorState, LogSummary, StorageState|None, list[Event])
-        self._on_poll = on_poll
 
         # Initialise psutil handle
         if self._pid:
@@ -238,9 +235,6 @@ class ProcessMonitor:
                 storage = self._storage_monitor.poll_worst()
                 events = self._event_detector.detect(state, log_summary, storage)
 
-                if self._on_poll:
-                    self._on_poll(state, log_summary, storage, events)
-
                 if events and self._on_events:
                     self._on_events(events, state, log_summary, storage)
 
@@ -251,16 +245,6 @@ class ProcessMonitor:
                 time.sleep(self._interval_s)
         except KeyboardInterrupt:
             log.info("Monitor interrupted by user")
-            # If we launched the target process, Ctrl+C should stop it too.
-            if self._proc is not None and self._proc.poll() is None:
-                log.info("Terminating launched process (pid=%s)", self._proc.pid)
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    log.warning("Process did not terminate in time; killing pid=%s", self._proc.pid)
-                    self._proc.kill()
-                    self._proc.wait(timeout=3)
         finally:
             self._running = False
 
@@ -286,15 +270,6 @@ class ProcessMonitor:
                 state.exit_code = retcode
                 if retcode < 0:
                     state.killed_by_signal = -retcode
-                # Drain any remaining stdout/stderr before returning.
-                # The background reader threads may still be processing the
-                # final lines, so join briefly to let them finish.
-                if self._stdout_reader:
-                    self._stdout_reader._thread.join(timeout=2.0)
-                    state.stdout_delta = "".join(self._stdout_reader.get_delta())
-                if self._stderr_reader:
-                    self._stderr_reader._thread.join(timeout=2.0)
-                    state.stderr_delta = "".join(self._stderr_reader.get_delta())
                 return state
 
         # psutil-based probing

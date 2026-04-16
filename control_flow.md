@@ -14,19 +14,6 @@ xpu.bat
        - stop llama-server on monitor exit
 ```
 
-## Launcher Flow (Linux/WSL)
-
-```text
-xpu.sh
-  -> parse mode: server | monitor | help
-  -> if server: run llama-server in foreground
-  -> if monitor:
-       - start llama-server in background
-       - wait for /health
-       - run python -m src.agent_core monitor ...
-       - stop llama-server on monitor exit
-```
-
 ## Python Entry Flow
 
 ```text
@@ -66,20 +53,19 @@ LLM strategy behavior:
 - local-then-gemini: try local first, then Gemini if local fails and a Gemini key exists, else use deterministic fallback.
 - deterministic: skip LLM calls entirely and write report plus notification directly.
 
-## Tool Call Flow
+## LLM Report Generation Flow
 
 ```text
-build_monitor_agent(...)
-  -> tools:
-       - write_report
-       - send_notification
-  -> ToolCallingAgent with MONITOR_SYSTEM_PROMPT
+_generate_report_text(model, observation)
+  -> model.generate_text(MONITOR_SYSTEM_PROMPT, observation)
+  -> returns raw text with ===REPORT=== / ===NOTIFICATION=== / ===END=== delimiters
+
+_parse_llm_output(raw_text)
+  -> extracts (report_body, notification_brief) or (None, None)
 ```
 
-Expected agent action order:
-
-1. write_report
-2. send_notification
+The LLM is used for single-call text generation only (no agent, no tools, no multi-step loop).
+Report writing and notification sending are handled by Python functions directly.
 
 ## Fallback Flow
 

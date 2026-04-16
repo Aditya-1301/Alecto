@@ -7,7 +7,6 @@ No agent framework, no tool calling, no multi-step loops.
 import json
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -210,23 +209,17 @@ def check_backend_health(backend: str, model_id: str | None = None) -> tuple[boo
 
 
 def try_restart_llamacpp_server() -> tuple[bool, str]:
-    """Attempt to restart the llamacpp server using env vars set by xpu.bat / xpu.sh.
+    """Attempt to restart the llamacpp server using env vars set by xpu.bat.
 
     Returns (success, message).  Blocks for up to ~3 minutes while polling.
-    Only works when the TUI was launched via xpu.bat (Windows) or xpu.sh (Linux),
-    because LLAMA_BIN / LLAMA_SERVER and MODEL must be present in the environment.
+    Only works when launched via xpu.bat, because LLAMA_BIN and MODEL must
+    be present in the environment.
     """
     # ── Resolve binary ─────────────────────────────────────────────────────
-    if sys.platform == "win32":
-        llama_bin = os.environ.get("LLAMA_BIN", "")
-        if not llama_bin:
-            return False, "LLAMA_BIN env var not set — cannot auto-restart"
-        exe = Path(llama_bin) / "llama-server.exe"
-    else:
-        llama_server_env = os.environ.get("LLAMA_SERVER", "")
-        if not llama_server_env:
-            return False, "LLAMA_SERVER env var not set — cannot auto-restart"
-        exe = Path(llama_server_env)
+    llama_bin = os.environ.get("LLAMA_BIN", "")
+    if not llama_bin:
+        return False, "LLAMA_BIN env var not set — cannot auto-restart"
+    exe = Path(llama_bin) / "llama-server.exe"
 
     if not exe.exists():
         return False, f"llama-server binary not found at {exe}"
@@ -236,7 +229,7 @@ def try_restart_llamacpp_server() -> tuple[bool, str]:
     if not model or not Path(model).exists():
         return False, "MODEL env var not set or file not found"
 
-    # ── Build command (mirrors xpu.bat / xpu.sh server args) ───────────────
+    # ── Build command (mirrors xpu.bat server args) ────────────────────────
     reasoning_env = os.environ.get("REASONING", "--reasoning-format none")
     reasoning_args = reasoning_env.split() if reasoning_env.strip() else []
     server_log = os.environ.get("SERVER_LOG", "")
@@ -253,13 +246,10 @@ def try_restart_llamacpp_server() -> tuple[bool, str]:
     ] + reasoning_args + ["--timeout", "120"]
 
     # ── Kill any stale server process ───────────────────────────────────────
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "llama-server.exe"],
-            capture_output=True,
-        )
-    else:
-        subprocess.run(["pkill", "-f", "llama-server"], capture_output=True)
+    subprocess.run(
+        ["taskkill", "/F", "/IM", "llama-server.exe"],
+        capture_output=True,
+    )
     time.sleep(1)
 
     # ── Launch in background ────────────────────────────────────────────────
@@ -273,10 +263,7 @@ def try_restart_llamacpp_server() -> tuple[bool, str]:
         else:
             extra = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
-        if sys.platform == "win32":
-            subprocess.Popen(cmd, **extra, creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            subprocess.Popen(cmd, **extra, start_new_session=True, close_fds=True)
+        subprocess.Popen(cmd, **extra, creationflags=subprocess.CREATE_NO_WINDOW)
     except Exception as exc:
         return False, f"Failed to start server process: {exc}"
 

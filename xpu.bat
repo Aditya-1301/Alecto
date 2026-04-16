@@ -57,7 +57,7 @@ if not exist "%MODEL%" (
 
 REM ── Create logs directory ────────────────────────────────────
 if not exist "%PROJECT%\logs" mkdir "%PROJECT%\logs"
-REM Use a separate log file from xpu.sh to avoid WSL/Windows file-lock conflicts.
+REM Server log file.
 set SERVER_LOG=%PROJECT%\logs\server-win.log
 
 REM ── 1. Parse subcommand (first positional arg) ───────────────
