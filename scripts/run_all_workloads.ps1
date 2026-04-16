@@ -220,6 +220,19 @@ switch ($effectiveMode) {
 
 $env:XPU_WORKLOAD_SCALE = "$WorkloadScale"
 $env:DISK_FILL_MB = "$(200 * $WorkloadScale)"
+$env:XPUAGENTS_GEMINI_MODEL = $GeminiModel
+
+# Per-workload extra CLI flags
+$workloadExtraArgs = @{
+    "missing_output.py" = @(
+        "--expected-output", "tests/workloads/tmp_disk_fill/model_checkpoint.pt",
+        "--expected-output", "tests/workloads/tmp_disk_fill/metrics.json"
+    )
+    "disk_filler.py" = @(
+        "--watch-dir", "tests/workloads/tmp_disk_fill",
+        "--storage-threshold", "70"
+    )
+}
 
 for ($idx = 0; $idx -lt $workloads.Count; $idx++) {
     $w = $workloads[$idx]
@@ -230,21 +243,26 @@ for ($idx = 0; $idx -lt $workloads.Count; $idx++) {
     }
 
     $reportsDir = $ReportsRoot
+    $backendArg = if ($effectiveMode -eq "gemini") { "gemini" } else { "llamacpp" }
 
     $args = @(
-        "run", "python", "-m", "src.agent_core",
-        "--llm-mode", $effectiveMode,
-        "--gemini-model", $GeminiModel,
+        "run", "python", "-m", "src.agent_core", "monitor",
+        "--backend", $backendArg,
         "--ntfy-topic", $NtfyTopic,
         "--ntfy-server", $NtfyServer,
         "--reports-dir", $reportsDir,
-        "--interval", "$Interval",
-        "--launch", "python", $scriptPath
+        "--interval", "$Interval"
     )
-
     if ($NoDashboard) {
         $args += "--no-dashboard"
     }
+
+    # Splice in workload-specific flags before --launch
+    if ($workloadExtraArgs.ContainsKey($w)) {
+        $args += $workloadExtraArgs[$w]
+    }
+
+    $args += @("--launch", "python", $scriptPath)
 
     Write-Host "`n=== Workload: $w ===" -ForegroundColor Yellow
     & uv @args

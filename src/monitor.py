@@ -125,6 +125,7 @@ class ProcessMonitor:
         allowed_child_names: list[str] | None = None,
         allow_any_child: bool = False,
         on_events: "callable | None" = None,
+        on_poll: "callable | None" = None,
     ):
         # Process tracking
         self._proc = proc  # only set in launch mode
@@ -157,6 +158,8 @@ class ProcessMonitor:
 
         # Callback invoked with (list[Event], MonitorState, LogSummary, StorageState)
         self._on_events = on_events
+        # Callback invoked every poll cycle: (MonitorState, LogSummary, StorageState, list[Event])
+        self._on_poll = on_poll
 
         # Initialise psutil handle
         if self._pid:
@@ -234,6 +237,9 @@ class ProcessMonitor:
                 log_summary = self._poll_logs(state)
                 storage = self._storage_monitor.poll_worst()
                 events = self._event_detector.detect(state, log_summary, storage)
+
+                if self._on_poll:
+                    self._on_poll(state, log_summary, storage, events)
 
                 if events and self._on_events:
                     self._on_events(events, state, log_summary, storage)

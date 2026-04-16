@@ -305,103 +305,56 @@ class TestEventDetector:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# NotificationTool
+# _parse_llm_response
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class TestNotificationTool:
-    @pytest.fixture(autouse=True)
-    def _skip_no_smolagents(self):
-        pytest.importorskip("smolagents", reason="smolagents not installed")
-
-    def test_sends_request(self):
-        from src.tools.notification import NotificationTool
-        tool = NotificationTool(topic="test-topic", rate_limit_s=0)
-        with patch("src.tools.notification.requests.post") as mock_post:
-            mock_resp = MagicMock()
-            mock_resp.raise_for_status = MagicMock()
-            mock_post.return_value = mock_resp
-            result = tool.forward("Test Title", "Test message", priority=3, tags="rocket")
-        assert "sent" in result.lower()
-        mock_post.assert_called_once()
-        call_kwargs = mock_post.call_args
-        assert "test-topic" in call_kwargs[0][0] or "test-topic" in str(call_kwargs)
-
-    def test_rate_limiting(self):
-        from src.tools.notification import NotificationTool
-        tool = NotificationTool(topic="test-topic", rate_limit_s=120)
-        with patch("src.tools.notification.requests.post") as mock_post:
-            mock_resp = MagicMock()
-            mock_resp.raise_for_status = MagicMock()
-            mock_post.return_value = mock_resp
-            r1 = tool.forward("Same Title", "msg 1")
-            r2 = tool.forward("Same Title", "msg 2")
-        assert "sent" in r1.lower()
-        assert "rate limited" in r2.lower()
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# ReportWriterTool
-# ═══════════════════════════════════════════════════════════════════════════════
-
-class TestReportWriterTool:
-    @pytest.fixture(autouse=True)
-    def _skip_no_smolagents(self):
-        pytest.importorskip("smolagents", reason="smolagents not installed")
-
-    def test_writes_report(self, tmp_path):
-        from src.tools.report import ReportWriterTool
-        tool = ReportWriterTool(reports_dir=str(tmp_path / "reports"))
-        result = tool.forward(
-            process_name="python train.py",
-            status="SUCCESS",
-            title="Training Complete",
-            body="All 10 epochs finished. Final loss: 0.01",
+class TestParseLlmResponse:
+    def test_parses_full_response(self):
+        from src.agent_core import _parse_llm_response
+        raw = (
+            "===REPORT===\n"
+            "# Executive Summary\nProcess crashed.\n"
+            "===NOTIFICATION===\n"
+            "CRITICAL: process crashed with exit code 1\n"
+            "===END==="
         )
-        assert "Report written" in result
-        # Verify file exists
-        report_dir = tmp_path / "reports" / "train"
-        files = list(report_dir.glob("*.md"))
-        assert len(files) == 1
-        content = files[0].read_text()
-        assert "Training Complete" in content
-        assert "SUCCESS" in content
-        assert "Final loss" in content
+        report, notif = _parse_llm_response(raw)
+        assert "Executive Summary" in report
+        assert "CRITICAL" in notif
 
-    def test_status_in_filename(self, tmp_path):
-        from src.tools.report import ReportWriterTool
-        tool = ReportWriterTool(reports_dir=str(tmp_path / "reports"))
-        tool.forward("myprocess", "CRITICAL", "Crash", "Process crashed")
-        report_dir = tmp_path / "reports" / "myprocess"
-        files = list(report_dir.glob("*CRITICAL*"))
-        assert len(files) == 1
+    def test_parses_report_only(self):
+        from src.agent_core import _parse_llm_response
+        raw = "===REPORT===\n# Report body\n===END==="
+        report, notif = _parse_llm_response(raw)
+        assert "Report body" in report
+        assert notif is None
 
-    def test_invalid_status_defaults_to_info(self, tmp_path):
-        from src.tools.report import ReportWriterTool
-        tool = ReportWriterTool(reports_dir=str(tmp_path / "reports"))
-        tool.forward("proc", "BOGUS", "Test", "body")
-        report_dir = tmp_path / "reports" / "proc"
-        files = list(report_dir.glob("*INFO*"))
-        assert len(files) == 1
+    def test_handles_missing_delimiters(self):
+        from src.agent_core import _parse_llm_response
+        report, notif = _parse_llm_response("Just some text without delimiters.")
+        assert report is None
+        assert notif is None
+
+    def test_handles_no_end_delimiter(self):
+        from src.agent_core import _parse_llm_response
+        raw = "===REPORT===\n# Report\n===NOTIFICATION===\nAlert text"
+        report, notif = _parse_llm_response(raw)
+        assert "Report" in report
+        assert "Alert text" in notif
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# build_monitor_agent
+# _build_monitor_model
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class TestBuildMonitorAgent:
-    @pytest.fixture(autouse=True)
-    def _skip_no_smolagents(self):
-        pytest.importorskip("smolagents", reason="smolagents not installed")
+class TestBuildMonitorModel:
+    def test_returns_none_on_failure(self):
+        from src.agent_core import _build_monitor_model
+        model = _build_monitor_model(backend="nonexistent_backend")
+        assert model is None
 
-    def test_returns_agent_with_correct_tools(self):
-        from src.agent_core import build_monitor_agent
-        agent = build_monitor_agent(model_size="qwen", backend="ollama")
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "send_notification" in tool_names
-        assert "write_report" in tool_names
-
-    def test_uses_monitor_prompt(self):
-        from src.agent_core import build_monitor_agent
-        from src.prompts import MONITOR_SYSTEM_PROMPT
-        agent = build_monitor_agent(model_size="qwen", backend="ollama")
-        assert agent.instructions == MONITOR_SYSTEM_PROMPT
+    def test_returns_model_for_valid_backend(self):
+        from src.agent_core import _build_monitor_model
+        model = _build_monitor_model(backend="llamacpp")
+        assert model is not None
+        assert hasattr(model, "generate_text")

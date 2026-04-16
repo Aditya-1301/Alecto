@@ -196,57 +196,209 @@ def build_agent(
     return agent
 
 
-# ── Monitor agent builder ────────────────────────────────────────────────────
+# ── Monitor model builder ─────────────────────────────────────────────────────
 
-def build_monitor_agent(
-    model_size: str | None = None,
-    backend: str | None = None,
-    ntfy_topic: str = "xpu-monitor",
-    ntfy_server: str = "https://ntfy.sh",
-    reports_dir: str = "reports",
-    verbosity_level: int = 0,
-):
-    """Build an agent specialised for process monitoring.
+def _build_monitor_model(backend: str | None = None):
+    """Create a lightweight model handle for monitor text generation.
 
-    Returns None if smolagents is not installed (monitor runs without LLM).
+    Returns a LlamaCppHandle or GeminiModel instance, or None on failure.
+    No agent framework, no tool-calling — just direct text generation.
     """
     try:
-        from smolagents import ToolCallingAgent
         from src.models import get_model
-        from src.prompts import MONITOR_SYSTEM_PROMPT
-        from src.guardrails import check_answer_not_empty, LoopDetector, StepCollector
-        from src.tools.notification import NotificationTool
-        from src.tools.report import ReportWriterTool
-    except ImportError as exc:
+        return get_model(backend=backend or "llamacpp")
+    except Exception as exc:
         import logging
         logging.getLogger(__name__).warning(
-            "smolagents not available (%s) — monitor will run without LLM agent.", exc
+            "Could not initialise LLM model (%s) — monitor will use deterministic fallback.", exc
         )
         return None
 
-    model = get_model(model_size=model_size or "qwen", backend=backend)
 
-    tools = [
-        NotificationTool(topic=ntfy_topic, server=ntfy_server),
-        ReportWriterTool(reports_dir=reports_dir),
-    ]
+def _parse_llm_response(raw: str) -> tuple[str | None, str | None]:
+    """Extract report body and notification from delimited LLM output.
 
-    # Keep monitor decisions short and fail fast on repetitive/invalid tool loops.
-    loop_detector = LoopDetector(max_identical=1, max_no_action=1, max_per_tool=2)
-    step_collector = StepCollector()
+    Expected format:
+        ===REPORT===
+        <markdown report>
+        ===NOTIFICATION===
+        <one-line notification>
+        ===END===
 
-    agent = ToolCallingAgent(
-        tools=tools,
-        model=model,
-        instructions=MONITOR_SYSTEM_PROMPT,
-        max_steps=4,
-        planning_interval=None,
-        final_answer_checks=[check_answer_not_empty],
-        step_callbacks=[loop_detector, step_collector],
-        verbosity_level=verbosity_level,
+    Returns (report_body, notification_line).  Either may be None on parse failure.
+    """
+    report_body = None
+    notification = None
+
+    if "===REPORT===" in raw:
+        after_report = raw.split("===REPORT===", 1)[1]
+        if "===NOTIFICATION===" in after_report:
+            report_body = after_report.split("===NOTIFICATION===", 1)[0].strip()
+            after_notif = after_report.split("===NOTIFICATION===", 1)[1]
+            if "===END===" in after_notif:
+                notification = after_notif.split("===END===", 1)[0].strip()
+            else:
+                notification = after_notif.strip()
+        else:
+            # No notification delimiter — treat everything as report
+            if "===END===" in after_report:
+                report_body = after_report.split("===END===", 1)[0].strip()
+            else:
+                report_body = after_report.strip()
+
+    return report_body, notification
+
+
+def _has_gemini_key() -> bool:
+    """Check whether a Gemini API key is available in the environment."""
+    import os
+    return bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
+
+
+# Public alias so callers don't need the underscore-prefixed name.
+def build_monitor_model(backend: str | None = None):
+    """Create a lightweight model handle for monitor text generation (public API)."""
+    return _build_monitor_model(backend=backend)
+
+
+def _generate_report_text(model, observation: str) -> str:
+    """Call the LLM to generate a report from an observation string.
+
+    Returns the raw LLM output.  Does **not** catch exceptions — callers should
+    handle failures themselves.
+    """
+    from src.prompts import MONITOR_SYSTEM_PROMPT
+    return model.generate_text(
+        system_prompt=MONITOR_SYSTEM_PROMPT,
+        user_message=observation,
     )
-    agent._step_collector = step_collector
-    return agent
+
+
+def _parse_llm_output(raw: str) -> tuple[str | None, str | None]:
+    """Parse LLM output like ``_parse_llm_response`` but truncate notification to 300 chars."""
+    report, notif = _parse_llm_response(raw)
+    if notif and len(notif) > 300:
+        truncated = notif[:297]
+        last_space = truncated.rfind(" ")
+        if last_space > 0:
+            truncated = truncated[:last_space]
+        notif = truncated + "..."
+    return report, notif
+
+
+def _extract_executive_summary(report: str) -> str | None:
+    """Return the first sentence of the Executive Summary section, or None."""
+    import re
+    match = re.search(r"##\s*Executive Summary\s*\n(.+)", report)
+    if not match:
+        return None
+    text = match.group(1).strip()
+    period = text.find(".")
+    if period >= 0:
+        return text[: period + 1]
+    return text
+
+
+def _build_monitor_observation(state, filtered_events, log_summary, storage) -> str:
+    """Build a structured observation string for LLM analysis.
+
+    Output contains a ``MONITOR_CONTEXT_JSON:`` block followed by error lines
+    and a ``RAW_LOG_VIEW:`` section.
+    """
+    import json
+
+    context: dict = {
+        "process": {
+            "command": state.command,
+            "pid": state.pid,
+            "elapsed_s": state.elapsed_s,
+            "cpu_pct": state.cpu_pct,
+            "rss_bytes": state.rss_bytes,
+            "peak_rss_bytes": state.peak_rss_bytes,
+            "exited": state.process_exited,
+            "exit_code": state.exit_code,
+            "child_pids": state.child_pids,
+            "network_connections": state.network_connections,
+        },
+        "events": [
+            {
+                "severity": e.severity.name,
+                "type": e.event_type.value,
+                "message": e.message,
+                "details": e.details,
+            }
+            for e in filtered_events
+        ],
+        "log_summary": {
+            "total_lines": log_summary.total_lines,
+            "error_count": log_summary.error_count,
+            "warning_count": log_summary.warning_count,
+            "test_passes": log_summary.test_passes,
+            "test_failures": log_summary.test_failures,
+            "error_lines": log_summary.error_lines,
+            "warning_lines": log_summary.warning_lines,
+            "tracebacks": log_summary.tracebacks,
+            "keyword_hits": log_summary.keyword_hits,
+            "metrics": log_summary.metrics,
+        },
+    }
+    if storage:
+        context["storage"] = {
+            "path": storage.path,
+            "usage_pct": storage.usage_pct,
+            "free_bytes": storage.free_bytes,
+            "write_rate_bytes_s": storage.write_rate_bytes_s,
+        }
+
+    parts: list[str] = ["MONITOR_CONTEXT_JSON:"]
+    parts.append(json.dumps(context, indent=2))
+
+    if log_summary.error_lines:
+        parts.append("")
+        for line in log_summary.error_lines:
+            parts.append(line)
+
+    parts.append("")
+    parts.append("RAW_LOG_VIEW:")
+    parts.append(log_summary.for_llm())
+
+    return "\n".join(parts)
+
+
+def _parse_args(argv: list[str] | None = None):
+    """Parse monitor CLI arguments (flat parser, optional ``monitor`` prefix).
+
+    This is the preferred entry-point for programmatic use.  ``main()`` still
+    uses the full subparser tree for backward-compat with chat modes.
+    """
+    parser = argparse.ArgumentParser(description="XPU_Agents monitor")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--launch", nargs="+")
+    group.add_argument("--pid", type=int)
+    group.add_argument("--name", type=str)
+
+    parser.add_argument("--interval", type=float, default=10.0)
+    parser.add_argument("--log", action="append", default=[])
+    parser.add_argument("--watch-dir", action="append", default=[])
+    parser.add_argument("--keyword", action="append", default=[])
+    parser.add_argument("--storage-threshold", type=float, default=90.0)
+    parser.add_argument("--max-duration", type=float, default=None)
+    parser.add_argument("--expected-output", action="append", default=[])
+    parser.add_argument("--allow-child-name", action="append", default=[])
+    parser.add_argument("--allow-any-child", action="store_true")
+    parser.add_argument("--ntfy-topic", default="xpu-monitor")
+    parser.add_argument("--ntfy-server", default="https://ntfy.sh")
+    parser.add_argument("--reports-dir", default="reports")
+    parser.add_argument("--model", "-m", default=None)
+    parser.add_argument("--backend", "-b", default=None)
+    parser.add_argument("--no-dashboard", action="store_true")
+
+    raw_args = argv if argv is not None else sys.argv[1:]
+    # Strip legacy "monitor" prefix
+    if raw_args and raw_args[0] == "monitor":
+        raw_args = list(raw_args[1:])
+
+    return parser.parse_args(raw_args)
 
 
 # ── Dynamic difficulty classification ────────────────────────────────────────
@@ -357,6 +509,7 @@ def main():
     mon_parser.add_argument("--reports-dir", default="reports", help="Report output directory (default: reports)")
     mon_parser.add_argument("--model", "-m", default=None, dest="model", help="Model: qwen, lfm, gemma, gemini")
     mon_parser.add_argument("--backend", "-b", default=None, help="Backend: ollama, llamacpp, or gemini")
+    mon_parser.add_argument("--no-dashboard", action="store_true", help="Disable the Rich TUI dashboard")
 
     # ── default (chat) subcommand — preserve existing behaviour ───────────
     parser.add_argument("task", nargs="?", help="Task to execute (omit for TUI)")
@@ -381,59 +534,20 @@ def main():
         from src.monitor import ProcessMonitor
         from src.audit import AuditWriter, EventCoalescer
 
-        agent = build_monitor_agent(
-            model_size=args.model,
-            backend=args.backend,
-            ntfy_topic=args.ntfy_topic,
-            ntfy_server=args.ntfy_server,
-            reports_dir=args.reports_dir,
-        )
-        if agent is None:
+        model = _build_monitor_model(backend=args.backend)
+        if model is None:
             import logging as _log
             _log.getLogger(__name__).warning(
                 "Running in standalone mode (no LLM). Events will be logged but not analysed."
             )
+        else:
+            import logging as _log
+            _log.getLogger(__name__).info("LLM model ready: %s", type(model).__name__)
 
         resolved_backend = (args.backend or os.environ.get("XPUAGENTS_BACKEND", "llamacpp")).lower()
         backend_health_state = {"down_logged": False}
         audit_writer = AuditWriter()
         event_coalescer = EventCoalescer(window_s=30.0)
-
-        def _extract_tool_results(agent_obj):
-            """Pull tool calls and outputs from the agent's StepCollector after a run."""
-            tool_calls = []
-            tool_outputs = []
-            report_path = None
-            ntfy_status = None
-            ntfy_response = None
-
-            collector = getattr(agent_obj, "_step_collector", None)
-            if collector is None:
-                return tool_calls, tool_outputs, report_path, ntfy_status, ntfy_response
-
-            for step in collector.steps:
-                for tc in (getattr(step, "tool_calls", None) or []):
-                    name = getattr(tc, "name", getattr(tc, "tool_name", str(tc)))
-                    args_val = getattr(tc, "arguments", getattr(tc, "tool_arguments", ""))
-                    tool_calls.append({"name": name, "arguments": args_val})
-                obs = getattr(step, "observations", None)
-                if obs is not None:
-                    tool_outputs.append({"observation": obs})
-                    # Extract report path from tool output
-                    if isinstance(obs, str):
-                        if "Report written:" in obs:
-                            report_path = obs.split("Report written:", 1)[-1].strip()
-                        if "Fallback report written:" in obs:
-                            report_path = obs.split("Fallback report written:", 1)[-1].strip()
-
-            # Extract ntfy metadata from notification tool
-            for tool in agent_obj.tools.values():
-                if getattr(tool, "name", "") == "send_notification":
-                    ntfy_status = getattr(tool, "_last_http_status", None)
-                    ntfy_response = getattr(tool, "_last_response_body", None)
-                    break
-
-            return tool_calls, tool_outputs, report_path, ntfy_status, ntfy_response
 
         def on_events(events, state, log_summary, storage):
             """Callback: when notable events fire, log + coalesce + audit + LLM/fallback."""
@@ -460,7 +574,7 @@ def main():
 
             # Build observation text for the agent
             obs_parts = [f"Process: {state.command} (PID {state.pid})"]
-            obs_parts.append(f"Elapsed: {state.elapsed_s:.0f}s, CPU: {state.cpu_pct:.1f}%, RSS: {(state.rss_bytes or 0) / 1e6:.1f}MB")
+            obs_parts.append(f"Elapsed: {state.elapsed_s:.0f}s, CPU: {state.cpu_pct:.1f}%, Peak RSS: {(state.peak_rss_bytes or 0) / 1e6:.1f}MB")
             if state.process_exited:
                 obs_parts.append(f"EXITED with code {state.exit_code}")
             obs_parts.append("")
@@ -470,13 +584,19 @@ def main():
             obs_parts.append("")
             obs_parts.append(log_summary.for_llm())
             if storage:
-                obs_parts.append(f"\nStorage: {storage.path} — {storage.usage_pct:.1f}% used, {storage.free_bytes / 1e9:.1f}GB free")
+                storage_line = f"\nStorage: {storage.path} — {storage.usage_pct:.1f}% used, {storage.free_bytes / 1e9:.1f}GB free"
+                if storage.write_rate_bytes_s > 0:
+                    storage_line += f", write rate: {storage.write_rate_bytes_s / 1e6:.1f}MB/s"
+                if storage.time_to_full_s is not None:
+                    storage_line += f", time to full: {storage.time_to_full_s:.0f}s"
+                obs_parts.append(storage_line)
 
             observation = "\n".join(obs_parts)
             audit_rec.observation_sent = observation
 
-            if agent is not None:
+            if model is not None:
                 from src.models import check_backend_health, try_restart_llamacpp_server
+                from src.prompts import MONITOR_SYSTEM_PROMPT
 
                 backend_ok, backend_msg = check_backend_health(resolved_backend)
                 audit_rec.backend_ok = backend_ok
@@ -508,26 +628,50 @@ def main():
 
                 if backend_ok:
                     try:
-                        # Clear previous step data so we capture only this run
-                        collector = getattr(agent, "_step_collector", None)
-                        if collector:
-                            collector.steps.clear()
-
                         audit_rec.llm_called = True
-                        agent.run(observation)
+                        raw_response = model.generate_text(
+                            system_prompt=MONITOR_SYSTEM_PROMPT,
+                            user_message=observation,
+                        )
+                        audit_rec.llm_raw_response = raw_response
 
-                        # Extract tool results for audit
-                        tc, to, rp, ns, nr = _extract_tool_results(agent)
-                        audit_rec.llm_tool_calls = tc
-                        audit_rec.llm_tool_outputs = to
-                        audit_rec.report_path = rp
-                        audit_rec.ntfy_http_status = ns
-                        audit_rec.ntfy_response = nr
+                        report_body, notification_line = _parse_llm_response(raw_response)
+
+                        if report_body:
+                            report_res = _write_report_fallback(
+                                reports_dir=args.reports_dir,
+                                process_name=state.command or "process",
+                                status=max_severity.name,
+                                title="Monitor event summary",
+                                body=report_body,
+                            )
+                            _logger.info(report_res)
+                            if "written:" in report_res:
+                                audit_rec.report_path = report_res.split("written:", 1)[-1].strip()
+                            audit_rec.report_status = max_severity.name
+                        else:
+                            _logger.warning("LLM response did not contain a parseable report.")
+
+                        # Send notification via ntfy
+                        primary = filtered_events[0]
+                        ntfy_title = f"{max_severity.name}: {primary.event_type.value}"
+                        ntfy_msg = notification_line or primary.message
+                        notif_res, ntfy_status = _send_ntfy_fallback(
+                            server=args.ntfy_server,
+                            topic=args.ntfy_topic,
+                            title=ntfy_title,
+                            message=ntfy_msg[:250],
+                            priority=max_severity.ntfy_priority,
+                            tags=max_severity.emoji_tag,
+                        )
+                        _logger.info(notif_res)
+                        audit_rec.ntfy_http_status = ntfy_status
+                        audit_rec.ntfy_response = notif_res
 
                         audit_writer.commit(audit_rec)
                         return
                     except Exception as exc:
-                        logging.getLogger(__name__).error("Agent run failed: %s", exc)
+                        logging.getLogger(__name__).error("LLM generation failed: %s", exc)
                         audit_rec.llm_error = str(exc)
                 else:
                     _logger.info("Skipping LLM analysis because backend is unavailable.")
@@ -555,22 +699,25 @@ def main():
                 f"- Command: `{state.command}`",
                 f"- Elapsed: {state.elapsed_s:.0f}s",
                 f"- CPU: {state.cpu_pct:.1f}%",
-                f"- RSS: {(state.rss_bytes or 0) / 1e6:.1f}MB",
+                f"- Peak RSS: {(state.peak_rss_bytes or 0) / 1e6:.1f}MB",
                 f"- Exit code: {state.exit_code if state.process_exited else 'running'}",
                 "",
                 "## Events",
                 *event_lines,
             ]
             if storage:
-                body_parts.extend(
-                    [
-                        "",
-                        "## Storage",
-                        f"- Path: {storage.path}",
-                        f"- Used: {storage.usage_pct:.1f}%",
-                        f"- Free: {storage.free_bytes / 1e9:.1f}GB",
-                    ]
-                )
+                storage_parts = [
+                    "",
+                    "## Storage",
+                    f"- Path: {storage.path}",
+                    f"- Used: {storage.usage_pct:.1f}%",
+                    f"- Free: {storage.free_bytes / 1e9:.1f}GB",
+                ]
+                if storage.write_rate_bytes_s > 0:
+                    storage_parts.append(f"- Write rate: {storage.write_rate_bytes_s / 1e6:.1f}MB/s")
+                if storage.time_to_full_s is not None:
+                    storage_parts.append(f"- Time to full: {storage.time_to_full_s:.0f}s")
+                body_parts.extend(storage_parts)
 
             report_res = _write_report_fallback(
                 reports_dir=args.reports_dir,
@@ -619,7 +766,24 @@ def main():
         else:
             pm = ProcessMonitor.attach(name=args.name, **monitor_kwargs)
 
-        pm.run()
+        no_dash = getattr(args, "no_dashboard", False)
+        if no_dash:
+            pm.run()
+        else:
+            try:
+                from src.dashboard import MonitorDashboard
+                dash = MonitorDashboard(
+                    monitor=pm,
+                    backend=resolved_backend,
+                    model=args.model or "qwen",
+                )
+                dash.run()
+            except Exception as _dash_exc:
+                import logging as _log
+                _log.getLogger(__name__).warning(
+                    "Dashboard failed to start (%s) — falling back to headless mode.", _dash_exc
+                )
+                pm.run()
         return
 
     # ── original chat modes ───────────────────────────────────────────────

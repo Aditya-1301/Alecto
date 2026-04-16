@@ -3,6 +3,7 @@
 Provides direct HTTP / SDK calls for text generation.
 No agent framework, no tool calling, no multi-step loops.
 """
+from __future__ import annotations
 
 import json
 import os

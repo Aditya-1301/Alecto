@@ -117,8 +117,8 @@ class MonitorDashboard:
     # -- callback wiring ----------------------------------------------------
 
     def _install_callbacks(self) -> None:
-        orig_on_poll = self.monitor._on_poll
-        orig_on_events = self.monitor._on_events
+        orig_on_poll = getattr(self.monitor, "_on_poll", None)
+        orig_on_events = getattr(self.monitor, "_on_events", None)
 
         def on_poll(state, log_summary, storage, events):
             self.ds.state = state
