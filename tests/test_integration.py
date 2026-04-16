@@ -40,14 +40,13 @@ def test_llamacpp_health():
 @pytest.mark.integration
 @skip_no_llamacpp
 def test_llamacpp_qwen_generate():
-    model = get_model("qwen", backend="llamacpp", max_tokens=64)
-    result = model.generate([
-        {"role": "user", "content": "Reply with exactly: pong"}
-    ])
-    has_text = bool((result.content or "").strip())
-    has_tool_calls = bool(getattr(result, "tool_calls", None))
-    has_output_tokens = bool(getattr(result, "token_usage", None) and result.token_usage.output_tokens > 0)
-    assert has_text or has_tool_calls or has_output_tokens
+    model = get_model("llamacpp")
+    result = model.generate_text(
+        system_prompt="You are a helpful assistant.",
+        user_message="Reply with exactly: pong",
+        max_tokens=64,
+    )
+    assert result.strip(), "Expected non-empty response from llama.cpp"
 
 
 @pytest.mark.integration

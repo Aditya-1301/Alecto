@@ -1,172 +1,150 @@
-"""Unit tests for src.models in monitor-focused mode."""
+"""Unit tests for the new minimal src.models (no smolagents)."""
 
 from __future__ import annotations
 
-import json
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
-from smolagents.models import ChatMessage
 
 from src.models import (
-    _detect_family,
-    _parse_tool_calls_with_fallback,
+    LlamaCppHandle,
+    GeminiModel,
     _resolve_gemini_model,
     get_model,
-    LlamaCppModel,
-    GeminiModel,
-    QWEN_TOOL_PARAMS,
-    LLAMACPP_GGUF_NAMES,
     check_backend_health,
+    LLAMA_CPP_BASE,
+    DEFAULT_GEMINI_MODEL,
 )
 
 
-class TestDetectFamily:
-    def test_qwen_defaults(self):
-        assert _detect_family("qwen") == "qwen3"
-        assert _detect_family("Qwen3.5-2B-Q4_K_M.gguf") == "qwen3"
+# ── LlamaCppHandle ────────────────────────────────────────────────────────────
 
-    def test_other_families_still_detect(self):
-        assert _detect_family("lfm-1.2b") == "lfm2"
-        assert _detect_family("gemma4-e2b") == "gemma4"
+class TestLlamaCppHandle:
+    def test_init_strips_v1(self):
+        h = LlamaCppHandle(model_id="test", llamacpp_base="http://localhost:8080/v1")
+        assert h.llamacpp_base == "http://localhost:8080"
+
+    def test_generate_text_success(self):
+        h = LlamaCppHandle(model_id="m")
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {
+            "choices": [{"message": {"content": "hello world"}}]
+        }
+        fake_resp.raise_for_status.return_value = None
+
+        with patch("src.models.requests.post", return_value=fake_resp) as mock_post:
+            result = h.generate_text("sys prompt", "user msg")
+
+        assert result == "hello world"
+        call_json = mock_post.call_args.kwargs.get("json") or mock_post.call_args[1].get("json")
+        assert call_json["messages"][0]["role"] == "system"
+        assert call_json["messages"][1]["role"] == "user"
+
+    def test_generate_text_connection_error_retries(self):
+        h = LlamaCppHandle(model_id="m")
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+        fake_resp.raise_for_status.return_value = None
+
+        with patch(
+            "src.models.requests.post",
+            side_effect=[requests.exceptions.ConnectionError("down"), fake_resp],
+        ):
+            with patch("src.models.time.sleep"):
+                result = h.generate_text("sys", "msg")
+        assert result == "ok"
 
 
-class TestLocalModelConfig:
-    def test_qwen_max_tokens(self):
-        assert QWEN_TOOL_PARAMS["max_tokens"] == 1024
+# ── GeminiModel ───────────────────────────────────────────────────────────────
 
-    def test_llamacpp_aliases_present(self):
-        for k in ("qwen", "2b", "qwen-2b"):
-            assert k in LLAMACPP_GGUF_NAMES
-            assert LLAMACPP_GGUF_NAMES[k].endswith(".gguf")
+class TestGeminiModel:
+    def test_init_requires_api_key(self, monkeypatch):
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="API_KEY"):
+            GeminiModel()
+
+    def test_retry_delay_returns_none_for_non_transient(self):
+        assert GeminiModel._retry_delay(RuntimeError("bad input"), 1) is None
+
+    def test_retry_delay_returns_float_for_429(self):
+        delay = GeminiModel._retry_delay(RuntimeError("HTTP 429 rate limited"), 1)
+        assert isinstance(delay, float)
+
+    def test_retry_delay_parses_retryDelay(self):
+        exc = RuntimeError("429 RESOURCE_EXHAUSTED 'retryDelay': '30s'")
+        delay = GeminiModel._retry_delay(exc, 1)
+        assert delay == 30.0
 
 
-class TestGetModel:
-    def test_llamacpp_default(self):
-        m = get_model(backend="llamacpp")
-        assert isinstance(m, LlamaCppModel)
-        assert m.model_id == "Qwen3.5-2B-Q4_K_M.gguf"
+# ── _resolve_gemini_model ─────────────────────────────────────────────────────
 
-    def test_llamacpp_non_qwen_local_size_forced_to_qwen(self):
-        m = get_model(model_size="lfm", backend="llamacpp")
-        assert isinstance(m, LlamaCppModel)
-        assert m.model_id == "Qwen3.5-2B-Q4_K_M.gguf"
+class TestResolveGeminiModel:
+    def test_default_returns_flash_lite(self, monkeypatch):
+        monkeypatch.delenv("XPUAGENTS_GEMINI_MODEL", raising=False)
+        assert _resolve_gemini_model(None) == DEFAULT_GEMINI_MODEL
 
-    def test_ollama_is_rejected(self):
-        with pytest.raises(ValueError, match="Ollama backend has been removed"):
-            get_model(model_size="qwen", backend="ollama")
-
-    def test_unknown_backend_rejected(self):
-        with pytest.raises(ValueError, match="Unsupported backend"):
-            get_model(model_size="qwen", backend="unknown")
-
-    def test_gemini_returns_gemini_model(self, monkeypatch):
-        pytest.importorskip("google.genai", reason="google-genai not installed")
-        monkeypatch.setenv("GOOGLE_API_KEY", "x")
-        m = get_model(model_size="gemini-2.5-flash-lite", backend="gemini")
-        assert isinstance(m, GeminiModel)
-
-    def test_gemini_aliases_resolve(self):
-        assert _resolve_gemini_model("gemini") == "gemini-2.5-flash-lite"
+    def test_flash_alias(self, monkeypatch):
+        monkeypatch.delenv("XPUAGENTS_GEMINI_MODEL", raising=False)
         assert _resolve_gemini_model("flash") == "gemini-2.5-flash"
 
-
-class TestParseToolCallsFallback:
-    def test_empty_message_content_becomes_final_answer(self):
-        msg = ChatMessage.from_dict({"role": "assistant", "content": None, "tool_calls": None})
-        out = _parse_tool_calls_with_fallback(msg, "name", "arguments")
-        assert out.tool_calls is not None
-        assert out.tool_calls[0].function.name == "final_answer"
-        assert out.tool_calls[0].function.arguments.get("answer")
+    def test_env_override(self, monkeypatch):
+        monkeypatch.setenv("XPUAGENTS_GEMINI_MODEL", "gemini-custom")
+        assert _resolve_gemini_model(None) == "gemini-custom"
 
 
-class TestGeminiResponseExtraction:
-    class _FakeFunctionCall:
-        def __init__(self, name, args):
-            self.name = name
-            self.args = args
+# ── get_model factory ─────────────────────────────────────────────────────────
 
-    class _FakeResponse:
-        def __init__(self):
-            self.candidates = []
-            self.function_calls = [TestGeminiResponseExtraction._FakeFunctionCall("write_report", {"status": "SUCCESS"})]
-            self.text = None
+class TestGetModel:
+    def test_llamacpp_returns_handle(self):
+        with patch("src.models.requests.get") as mock_get:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {"data": [{"id": "qwen3"}]}
+            mock_get.return_value = mock_resp
 
-    def test_extract_uses_response_level_function_calls(self):
-        txt, tool_calls = GeminiModel._extract_response_content_and_tools(self._FakeResponse())
-        assert txt is None
-        assert tool_calls is not None
-        assert tool_calls[0]["function"]["name"] == "write_report"
+            m = get_model("llamacpp")
+        assert isinstance(m, LlamaCppHandle)
+        assert m.model_id == "qwen3"
 
+    def test_gemini_returns_model(self, monkeypatch):
+        monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+        with patch("google.genai.Client"):
+            m = get_model("gemini")
+        assert isinstance(m, GeminiModel)
 
-class TestLlamaCppXmlParser:
-    def test_parse_single_tool_call(self):
-        raw = (
-            "<tool_call>\n"
-            "<function=write_report>\n"
-            "<parameter=status>SUCCESS</parameter>\n"
-            "</function>\n"
-            "</tool_call>"
-        )
-        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
-        assert tool_calls is not None
-        assert len(tool_calls) == 1
-        assert tool_calls[0]["function"]["name"] == "write_report"
-        args = json.loads(tool_calls[0]["function"]["arguments"])
-        assert args["status"] == "SUCCESS"
-        assert remaining == ""
-
-    def test_non_tool_text_passthrough(self):
-        raw = "All done successfully."
-        tool_calls, remaining = LlamaCppModel._parse_xml_tool_calls(raw)
-        assert tool_calls is None
-        assert "All done" in remaining
-
-    def test_parse_incomplete_xml_parameters(self):
-        raw = (
-            "<tool_call>\n"
-            "<function=write_report>\n"
-            "<parameter=process_name>\npython tests/workloads/clean_success.py\n"
-            "<parameter=status>\nSUCCESS\n"
-            "<parameter=title>\nTraining Run Completed Successfully\n"
-            "<parameter=body>\nSummary body here"
-        )
-        tool_calls, _ = LlamaCppModel._parse_xml_tool_calls(raw)
-        assert tool_calls is not None
-        assert tool_calls[0]["function"]["name"] == "write_report"
-        args = json.loads(tool_calls[0]["function"]["arguments"])
-        assert args["process_name"] == "python tests/workloads/clean_success.py"
-        assert args["status"] == "SUCCESS"
-        assert args["title"] == "Training Run Completed Successfully"
+    def test_unknown_backend_raises(self):
+        with pytest.raises(ValueError, match="Unsupported backend"):
+            get_model("ollama")
 
 
-class TestBackendHealth:
+# ── check_backend_health ──────────────────────────────────────────────────────
+
+class TestCheckBackendHealth:
     def test_llamacpp_healthy(self):
         with patch("src.models.requests.get") as mock_get:
-            mock_get.return_value.status_code = 200
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_get.return_value = mock_resp
             ok, msg = check_backend_health("llamacpp")
         assert ok is True
-        assert "running" in msg
 
-    def test_llamacpp_connection_error(self):
-        with patch("src.models.requests.get", side_effect=requests.exceptions.ConnectionError("down")):
+    def test_llamacpp_down(self):
+        with patch(
+            "src.models.requests.get",
+            side_effect=requests.exceptions.ConnectionError("refused"),
+        ):
             ok, msg = check_backend_health("llamacpp")
         assert ok is False
-        assert "not running" in msg.lower()
 
-    def test_gemini_health_key_present(self, monkeypatch):
-        monkeypatch.setenv("GEMINI_API_KEY", "x")
+    def test_gemini_with_key(self, monkeypatch):
+        monkeypatch.setenv("GOOGLE_API_KEY", "x")
         ok, _ = check_backend_health("gemini")
         assert ok is True
 
-    def test_gemini_health_key_missing(self, monkeypatch):
+    def test_gemini_without_key(self, monkeypatch):
         monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         ok, _ = check_backend_health("gemini")
         assert ok is False
-
-    def test_ollama_health_reports_unsupported(self):
-        ok, msg = check_backend_health("ollama")
-        assert ok is False
-        assert "not supported" in msg.lower()

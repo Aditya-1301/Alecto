@@ -140,6 +140,8 @@ def _build_monitor_observation(
         except Exception:
             payload = str(details_obj)
         return _truncate(payload, 800)
+
+
     process_snapshot = {
         "command": state.command,
         "pid": state.pid,
@@ -222,79 +224,102 @@ def _build_monitor_observation(
     return "\n".join(sections)
 
 
-def build_monitor_agent(
+def _parse_llm_output(text: str) -> tuple[str | None, str | None]:
+    """Parse combined LLM output with ===REPORT=== and ===NOTIFICATION=== delimiters.
+
+    Returns (report_body, notification_brief).
+    Returns (None, None) if ===REPORT=== marker is missing (treat as full failure).
+    """
+    import re
+
+    # Try to find both sections
+    report_m = re.search(
+        r"===REPORT===\s*\n(.*?)(?=\n===NOTIFICATION===)", text, re.DOTALL
+    )
+    if report_m:
+        report_body = report_m.group(1).strip() or None
+        notif_m = re.search(
+            r"===NOTIFICATION===\s*\n(.*?)(?=\n===END===|\Z)", text, re.DOTALL
+        )
+        notification_brief = None
+        if notif_m:
+            raw = notif_m.group(1).strip()
+            if raw:
+                notification_brief = raw.split("\n")[0].strip()[:150]
+        return report_body, notification_brief
+
+    # No NOTIFICATION section — try report-only
+    report_m = re.search(
+        r"===REPORT===\s*\n(.*?)(?=\n===END===|\Z)", text, re.DOTALL
+    )
+    if report_m:
+        return report_m.group(1).strip() or None, None
+
+    return None, None
+
+
+def _extract_executive_summary(report_body: str, max_chars: int = 150) -> str | None:
+    """Extract first sentence of Executive Summary for notification fallback."""
+    import re
+
+    m = re.search(
+        r"##\s*Executive Summary\s*\n+(.*?)(?=\n##|\Z)", report_body, re.DOTALL
+    )
+    if not m:
+        return None
+    text = m.group(1).strip()
+    if not text:
+        return None
+    # Take first sentence
+    for end in (". ", ".\n"):
+        idx = text.find(end)
+        if idx >= 0:
+            text = text[: idx + 1]
+            break
+    return text[:max_chars]
+
+
+def _generate_report_text(model, observation: str) -> str:
+    """Single LLM call: observation → combined report + notification text.
+
+    Uses the model's generate_text() method (works for both LlamaCppHandle
+    and GeminiModel). Returns raw text containing ===REPORT=== / ===NOTIFICATION===
+    delimiters for parsing by _parse_llm_output().
+    """
+    from src.prompts import MONITOR_SYSTEM_PROMPT
+
+    return model.generate_text(
+        system_prompt=MONITOR_SYSTEM_PROMPT,
+        user_message=observation,
+    )
+
+
+def build_monitor_model(
     *,
     backend: str,
     gemini_model: str = "gemini-2.5-flash-lite",
-    ntfy_topic: str = "xpu-monitor",
-    ntfy_server: str = "https://ntfy.sh",
-    reports_dir: str = "reports",
-    verbosity_level: int = 0,
 ):
-    """Build an agent specialised for process monitoring.
+    """Build a lightweight model handle for text generation (no agent, no tools).
 
-    Returns None if smolagents is not installed (monitor runs without LLM).
+    Returns a LlamaCppHandle or GeminiModel, or None if initialisation fails.
     """
     try:
-        from smolagents import ToolCallingAgent
         from src.models import get_model
-        from src.prompts import MONITOR_SYSTEM_PROMPT
-        from src.guardrails import check_answer_not_empty, LoopDetector, StepCollector
-        from src.tools.notification import NotificationTool
-        from src.tools.report import ReportWriterTool
     except ImportError as exc:
         import logging
         logging.getLogger(__name__).warning(
-            "smolagents not available (%s) — monitor will run without LLM agent.", exc
+            "Model dependencies not available (%s) — monitor will run deterministic-only.", exc
         )
         return None
 
-    model_size = "qwen" if backend == "llamacpp" else gemini_model
     try:
-        model_kwargs = {"max_tokens": 700}
-        if backend == "llamacpp":
-            model_kwargs["max_tokens"] = 512
-            model_kwargs["temperature"] = 0.2
-        model = get_model(model_size=model_size, backend=backend, **model_kwargs)
+        return get_model(backend=backend, gemini_model=gemini_model)
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning(
             "Could not initialize %s monitor model (%s).", backend, exc
         )
         return None
-
-    tools = [
-        NotificationTool(topic=ntfy_topic, server=ntfy_server),
-        ReportWriterTool(reports_dir=reports_dir),
-    ]
-
-    # Keep monitor decisions bounded without tripping on first-step planning/tool calls.
-    loop_detector = LoopDetector(max_identical=3, max_no_action=3, max_per_tool=3)
-    step_collector = StepCollector()
-
-    def _check_required_monitor_tools(answer, memory=None, agent=None):
-        """Only allow final answer after both monitoring tools were used."""
-        called = set()
-        for step in step_collector.steps:
-            for tc in (getattr(step, "tool_calls", None) or []):
-                called.add(getattr(tc, "name", getattr(tc, "tool_name", str(tc))))
-            tn = getattr(step, "tool_name", None)
-            if tn:
-                called.add(tn)
-        return "write_report" in called and "send_notification" in called
-
-    agent = ToolCallingAgent(
-        tools=tools,
-        model=model,
-        instructions=MONITOR_SYSTEM_PROMPT,
-        max_steps=4,
-        planning_interval=None,
-        final_answer_checks=[check_answer_not_empty, _check_required_monitor_tools],
-        step_callbacks=[loop_detector, step_collector],
-        verbosity_level=verbosity_level,
-    )
-    agent._step_collector = step_collector
-    return agent
 
 
 def _has_gemini_key() -> bool:
@@ -363,7 +388,7 @@ def main():
 # ── Monitor mode ──────────────────────────────────────────────────────────────
 
 def _run_monitor_mode(args: argparse.Namespace):
-    """Run monitor with local, Gemini, hybrid, or deterministic strategy."""
+    """Run monitor with deterministic pipeline: LLM generates text, Python orchestrates."""
     import logging
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logger = logging.getLogger(__name__)
@@ -373,26 +398,21 @@ def _run_monitor_mode(args: argparse.Namespace):
     from src.audit import AuditWriter, EventCoalescer
     from src.models import check_backend_health, try_restart_llamacpp_server
 
-    local_agent = None
-    gemini_agent = None
+    # Build lightweight model handles (no agent, no tools)
+    local_model = None
+    gemini_model = None
     if args.llm_mode in ("local", "local-then-gemini"):
-        local_agent = build_monitor_agent(
+        local_model = build_monitor_model(
             backend="llamacpp",
             gemini_model=args.gemini_model,
-            ntfy_topic=args.ntfy_topic,
-            ntfy_server=args.ntfy_server,
-            reports_dir=args.reports_dir,
         )
     if args.llm_mode in ("gemini", "local-then-gemini") and _has_gemini_key():
-        gemini_agent = build_monitor_agent(
+        gemini_model = build_monitor_model(
             backend="gemini",
             gemini_model=args.gemini_model,
-            ntfy_topic=args.ntfy_topic,
-            ntfy_server=args.ntfy_server,
-            reports_dir=args.reports_dir,
         )
 
-    if local_agent is None and gemini_agent is None and args.llm_mode != "deterministic":
+    if local_model is None and gemini_model is None and args.llm_mode != "deterministic":
         logger.warning("No LLM available. Running deterministic-only mode.")
 
     backend_health_state = {"down_logged": False}
@@ -401,57 +421,6 @@ def _run_monitor_mode(args: argparse.Namespace):
 
     # Will be linked to the dashboard's DashboardState (if dashboard is used)
     dashboard_state = None
-
-    def _extract_tool_results(agent_obj):
-        """Pull tool calls and outputs from the agent's StepCollector after a run."""
-        tool_calls = []
-        tool_outputs = []
-        report_path = None
-        ntfy_status = None
-        ntfy_response = None
-
-        collector = getattr(agent_obj, "_step_collector", None)
-        if collector is None:
-            return tool_calls, tool_outputs, report_path, ntfy_status, ntfy_response
-
-        for step in collector.steps:
-            for tc in (getattr(step, "tool_calls", None) or []):
-                name = getattr(tc, "name", getattr(tc, "tool_name", str(tc)))
-                args_val = getattr(tc, "arguments", getattr(tc, "tool_arguments", ""))
-                tool_calls.append({"name": name, "arguments": args_val})
-            obs = getattr(step, "observations", None)
-            if obs is not None:
-                tool_outputs.append({"observation": obs})
-                if isinstance(obs, str):
-                    for line in obs.splitlines():
-                        line = line.strip()
-                        if line.startswith("Report written:"):
-                            report_path = line.split("Report written:", 1)[-1].strip()
-                        if line.startswith("Fallback report written:"):
-                            report_path = line.split("Fallback report written:", 1)[-1].strip()
-
-        for tool in agent_obj.tools.values():
-            if getattr(tool, "name", "") == "send_notification":
-                ntfy_status = getattr(tool, "_last_http_status", None)
-                ntfy_response = getattr(tool, "_last_response_body", None)
-                break
-
-        return tool_calls, tool_outputs, report_path, ntfy_status, ntfy_response
-
-    def _validate_monitor_tool_flow(tool_calls, report_path):
-        """Ensure the monitoring agent actually executed required tools."""
-        called = {tc.get("name") for tc in tool_calls if isinstance(tc, dict)}
-        missing = []
-        if "write_report" not in called:
-            missing.append("write_report")
-        if "send_notification" not in called:
-            missing.append("send_notification")
-        if "write_report" in called and not report_path:
-            missing.append("report_path")
-        if missing:
-            raise RuntimeError(
-                "LLM run incomplete; missing required monitoring outputs: " + ", ".join(missing)
-            )
 
     def _update_dashboard(audit_rec):
         """Push audit results into the dashboard state (if attached)."""
@@ -467,8 +436,66 @@ def _run_monitor_mode(args: argparse.Namespace):
         if getattr(audit_rec, "backend_restart_attempted", False):
             dashboard_state.restarts += 1
 
+    def _build_deterministic_report(state, filtered_events, log_summary, storage):
+        """Build a plain markdown report body without LLM."""
+        event_lines = [
+            f"- [{e.severity.name}] {e.event_type.value}: {e.message}"
+            for e in filtered_events
+        ]
+        parts = [
+            "## Snapshot",
+            f"- PID: {state.pid}",
+            f"- Command: `{state.command}`",
+            f"- Elapsed: {state.elapsed_s:.0f}s",
+            f"- CPU: {state.cpu_pct:.1f}%",
+            f"- RSS: {(state.rss_bytes or 0) / 1e6:.1f}MB",
+            f"- Exit code: {state.exit_code if state.process_exited else 'running'}",
+            "",
+            "## Events",
+            *event_lines,
+        ]
+        if storage:
+            parts.extend([
+                "",
+                "## Storage",
+                f"- Path: {storage.path}",
+                f"- Used: {storage.usage_pct:.1f}%",
+                f"- Free: {storage.free_bytes / 1e9:.1f}GB",
+            ])
+        if log_summary:
+            error_lines = getattr(log_summary, "error_lines", []) or []
+            tracebacks = getattr(log_summary, "tracebacks", []) or []
+            if error_lines or tracebacks:
+                parts.extend(["", "## Log Excerpts"])
+                for line in error_lines[:5]:
+                    parts.append(f"- `{str(line)[:200]}`")
+                for tb in tracebacks[:2]:
+                    parts.append(f"\n```\n{str(tb)[:500]}\n```")
+        return "\n".join(parts)
+
+    def _build_notification_message(state, filtered_events, max_severity):
+        """Build a deterministic notification title + message (no LLM needed)."""
+        process_name = _sanitize_process_name(state.command or "process")
+        primary = filtered_events[0]
+        title = f"{max_severity.name}: {process_name} {primary.event_type.value}"
+        msg_parts = [
+            f"{state.command or 'process'} (PID {state.pid})",
+            primary.message,
+            f"elapsed={state.elapsed_s:.0f}s",
+        ]
+        if state.process_exited:
+            msg_parts.append(f"exit={state.exit_code}")
+        message = " | ".join(msg_parts)
+        return title, message
+
     def on_events(events, state, log_summary, storage):
-        """Callback: when notable events fire, log + coalesce + audit + LLM/fallback."""
+        """Pipeline: gather context → single LLM call → parse report+notification → save → send.
+
+        Fallback rules (both report AND notification come from the same source):
+        1. LLM succeeds + both sections parsed → LLM report + LLM notification brief
+        2. LLM succeeds + notification missing → LLM report + Executive Summary extract
+        3. LLM fails or parse returns None → deterministic report + deterministic notification
+        """
         import logging as _log
         _logger = _log.getLogger(__name__)
         for e in events:
@@ -478,7 +505,7 @@ def _run_monitor_mode(args: argparse.Namespace):
             e.severity in (Severity.SUCCESS, Severity.PARTIAL) for e in events
         )
         if max_severity < Severity.WARNING and not has_completion:
-            return  # INFO-only cycle, skip LLM
+            return  # INFO-only cycle, skip
 
         # -- Event coalescing --
         filtered_events, was_coalesced = event_coalescer.filter(events)
@@ -490,7 +517,7 @@ def _run_monitor_mode(args: argparse.Namespace):
         audit_rec = audit_writer.begin_cycle(filtered_events, state, log_summary, storage)
         audit_rec.coalesced = was_coalesced
 
-        # Build structured context so the report can provide evidence-backed analysis.
+        # Step 1: Build structured observation context
         observation = _build_monitor_observation(
             state=state,
             filtered_events=filtered_events,
@@ -499,9 +526,12 @@ def _run_monitor_mode(args: argparse.Namespace):
         )
         audit_rec.observation_sent = observation
 
+        # Step 2: Single LLM call → parse into report_body + notification_brief
+        report_body = None
+        notification_brief = None
         llm_succeeded = False
 
-        if args.llm_mode in ("local", "local-then-gemini") and local_agent is not None:
+        if args.llm_mode in ("local", "local-then-gemini") and local_model is not None:
             backend_ok, backend_msg = check_backend_health("llamacpp")
             audit_rec.backend_ok = backend_ok
 
@@ -523,104 +553,70 @@ def _run_monitor_mode(args: argparse.Namespace):
             if backend_ok:
                 backend_health_state["down_logged"] = False
                 try:
-                    collector = getattr(local_agent, "_step_collector", None)
-                    if collector:
-                        collector.steps.clear()
                     audit_rec.llm_called = True
-                    local_agent.run(observation)
-                    tc, to, rp, ns, nr = _extract_tool_results(local_agent)
-                    _validate_monitor_tool_flow(tc, rp)
-                    audit_rec.llm_tool_calls = tc
-                    audit_rec.llm_tool_outputs = to
-                    audit_rec.report_path = rp
-                    audit_rec.ntfy_http_status = ns
-                    audit_rec.ntfy_response = nr
-                    llm_succeeded = True
+                    raw_output = _generate_report_text(local_model, observation)
+                    report_body, notification_brief = _parse_llm_output(raw_output)
+                    if report_body is not None:
+                        llm_succeeded = True
+                    else:
+                        _logger.warning("Local LLM output missing ===REPORT=== delimiters")
+                        audit_rec.llm_error = "Missing ===REPORT=== delimiters in output"
                 except Exception as exc:
-                    _logger.error("Local LLM run failed: %s", exc)
+                    _logger.error("Local LLM text generation failed: %s", exc)
                     audit_rec.llm_error = str(exc)
 
-        if not llm_succeeded and args.llm_mode in ("gemini", "local-then-gemini") and gemini_agent is not None:
+        if not llm_succeeded and args.llm_mode in ("gemini", "local-then-gemini") and gemini_model is not None:
             try:
-                collector = getattr(gemini_agent, "_step_collector", None)
-                if collector:
-                    collector.steps.clear()
                 audit_rec.llm_called = True
-                gemini_agent.run(observation)
-                tc, to, rp, ns, nr = _extract_tool_results(gemini_agent)
-                _validate_monitor_tool_flow(tc, rp)
-                audit_rec.llm_tool_calls = tc
-                audit_rec.llm_tool_outputs = to
-                audit_rec.report_path = rp
-                audit_rec.ntfy_http_status = ns
-                audit_rec.ntfy_response = nr
-                audit_rec.backend_ok = True
-                llm_succeeded = True
+                raw_output = _generate_report_text(gemini_model, observation)
+                report_body, notification_brief = _parse_llm_output(raw_output)
+                if report_body is not None:
+                    llm_succeeded = True
+                    audit_rec.backend_ok = True
+                else:
+                    _logger.warning("Gemini output missing ===REPORT=== delimiters")
+                    audit_rec.llm_error = (
+                        f"{audit_rec.llm_error or ''} | gemini: missing delimiters".strip(" |")
+                    )
             except Exception as exc:
-                _logger.error("Gemini fallback failed: %s", exc)
+                _logger.error("Gemini text generation failed: %s", exc)
                 audit_rec.llm_error = f"{audit_rec.llm_error or ''} | gemini: {exc}".strip(" |")
 
-        if llm_succeeded:
-            _update_dashboard(audit_rec)
-            audit_writer.commit(audit_rec)
-            return
+        # Case 2: LLM report succeeded but notification brief missing → extract from summary
+        if llm_succeeded and notification_brief is None:
+            notification_brief = _extract_executive_summary(report_body)
 
-        # Deterministic fallback
-        audit_rec.used_fallback = True
-        primary = filtered_events[0]
-        process_name = _sanitize_process_name(state.command or "process")
-        title = f"{max_severity.name}: {process_name} {primary.event_type.value}"
-        msg_parts = [
-            f"{state.command or 'process'} (PID {state.pid})",
-            primary.message,
-            f"elapsed={state.elapsed_s:.0f}s",
-        ]
-        if state.process_exited:
-            msg_parts.append(f"exit={state.exit_code}")
-        message = " | ".join(msg_parts)
+        # Case 3: Full deterministic fallback (both report AND notification)
+        if not llm_succeeded:
+            audit_rec.used_fallback = True
+            report_body = _build_deterministic_report(state, filtered_events, log_summary, storage)
+            notification_brief = None  # force deterministic notification below
 
-        event_lines = [
-            f"- [{e.severity.name}] {e.event_type.value}: {e.message}"
-            for e in filtered_events
-        ]
-        body_parts = [
-            "## Snapshot",
-            f"- PID: {state.pid}",
-            f"- Command: `{state.command}`",
-            f"- Elapsed: {state.elapsed_s:.0f}s",
-            f"- CPU: {state.cpu_pct:.1f}%",
-            f"- RSS: {(state.rss_bytes or 0) / 1e6:.1f}MB",
-            f"- Exit code: {state.exit_code if state.process_exited else 'running'}",
-            "",
-            "## Events",
-            *event_lines,
-        ]
-        if storage:
-            body_parts.extend([
-                "",
-                "## Storage",
-                f"- Path: {storage.path}",
-                f"- Used: {storage.usage_pct:.1f}%",
-                f"- Free: {storage.free_bytes / 1e9:.1f}GB",
-            ])
-
+        # Step 3: Save report to disk
         report_res = _write_report_fallback(
             reports_dir=args.reports_dir,
             process_name=state.command or "process",
             status=max_severity.name,
             title="Monitor event summary",
-            body="\n".join(body_parts),
+            body=report_body,
         )
         _logger.info(report_res)
         if "written:" in report_res:
             audit_rec.report_path = report_res.split("written:", 1)[-1].strip()
         audit_rec.report_status = max_severity.name
 
+        # Step 4: Send notification
+        # Title is ALWAYS deterministic (structural metadata)
+        ntfy_title, ntfy_det_message = _build_notification_message(
+            state, filtered_events, max_severity
+        )
+        # Message body: LLM notification_brief if available, else deterministic
+        ntfy_message = notification_brief if notification_brief else ntfy_det_message
         notif_res, ntfy_status = _send_ntfy_fallback(
             server=args.ntfy_server,
             topic=args.ntfy_topic,
-            title=title,
-            message=message,
+            title=ntfy_title,
+            message=ntfy_message,
             priority=max_severity.ntfy_priority,
             tags=max_severity.emoji_tag,
         )

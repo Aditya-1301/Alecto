@@ -181,18 +181,69 @@ class TestParseArgs:
         assert args.pid == 42
 
 
-class TestBuildMonitorAgent:
-    @pytest.fixture(autouse=True)
-    def _skip_if_no_smolagents(self):
-        pytest.importorskip("smolagents", reason="smolagents not installed")
-
-    def test_build_monitor_agent_returns_agent(self):
+class TestBuildMonitorModel:
+    def test_build_monitor_model_returns_model(self):
         with patch("src.models.get_model") as mock_get_model:
             mock_get_model.return_value = MagicMock()
-            agent = agent_core.build_monitor_agent(
+            model = agent_core.build_monitor_model(
                 backend="llamacpp",
-                ntfy_topic="xpu-monitor",
-                ntfy_server="https://ntfy.sh",
-                reports_dir="reports",
             )
-        assert agent is not None
+        assert model is not None
+
+    def test_build_monitor_model_returns_none_on_failure(self):
+        with patch("src.models.get_model", side_effect=RuntimeError("no server")):
+            model = agent_core.build_monitor_model(
+                backend="llamacpp",
+            )
+        assert model is None
+
+
+class TestGenerateReportText:
+    def test_generate_report_text_calls_model(self):
+        mock_model = MagicMock()
+        mock_model.generate_text.return_value = "## Executive Summary\nTest report"
+        result = agent_core._generate_report_text(mock_model, "test observation")
+        assert "Executive Summary" in result
+        mock_model.generate_text.assert_called_once()
+
+    def test_generate_report_text_propagates_error(self):
+        mock_model = MagicMock()
+        mock_model.generate_text.side_effect = RuntimeError("down")
+        with pytest.raises(RuntimeError):
+            agent_core._generate_report_text(mock_model, "test observation")
+
+
+class TestParseLlmOutput:
+    def test_parses_both_sections(self):
+        text = "===REPORT===\n# Report\nContent\n===NOTIFICATION===\nBrief msg\n===END==="
+        report, notif = agent_core._parse_llm_output(text)
+        assert "# Report" in report
+        assert notif == "Brief msg"
+
+    def test_missing_report_returns_none(self):
+        report, notif = agent_core._parse_llm_output("just some text")
+        assert report is None
+        assert notif is None
+
+    def test_missing_notification_returns_none_for_notif(self):
+        text = "===REPORT===\n# Report\nContent\n===END==="
+        report, notif = agent_core._parse_llm_output(text)
+        assert report is not None
+        assert notif is None
+
+    def test_notification_truncated_to_150(self):
+        long_brief = "x" * 200
+        text = f"===REPORT===\nReport\n===NOTIFICATION===\n{long_brief}\n===END==="
+        _, notif = agent_core._parse_llm_output(text)
+        assert len(notif) <= 150
+
+
+class TestExtractExecutiveSummary:
+    def test_extracts_first_sentence(self):
+        report = "# Report\n## Executive Summary\nProcess crashed with OOM. More details follow.\n## Details"
+        result = agent_core._extract_executive_summary(report)
+        assert result == "Process crashed with OOM."
+
+    def test_returns_none_if_no_summary(self):
+        result = agent_core._extract_executive_summary("# Report\nNo summary here")
+        assert result is None
