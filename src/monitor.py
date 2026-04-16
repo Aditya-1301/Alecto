@@ -122,7 +122,10 @@ class ProcessMonitor:
         storage_threshold_pct: float = 90.0,
         max_duration_s: float | None = None,
         expected_outputs: list[str] | None = None,
+        allowed_child_names: list[str] | None = None,
+        allow_any_child: bool = False,
         on_events: "callable | None" = None,
+        on_poll: "callable | None" = None,
     ):
         # Process tracking
         self._proc = proc  # only set in launch mode
@@ -139,10 +142,14 @@ class ProcessMonitor:
         # Sub-monitors
         self._log_analyzer = LogAnalyzer(paths=log_paths, watch_keywords=watch_keywords)
         self._storage_monitor = StorageMonitor(paths=watch_dirs, threshold_pct=storage_threshold_pct)
+        allowed = set(name.lower() for name in (allowed_child_names or []))
+        if allow_any_child:
+            allowed.add("*")
         self._event_detector = EventDetector(
             storage_threshold_pct=storage_threshold_pct,
             max_duration_s=max_duration_s,
             expected_outputs=expected_outputs,
+            allowed_child_names=allowed,
         )
 
         # Stream readers (launch mode only)
@@ -151,6 +158,8 @@ class ProcessMonitor:
 
         # Callback invoked with (list[Event], MonitorState, LogSummary, StorageState)
         self._on_events = on_events
+        # Callback invoked every poll cycle: (MonitorState, LogSummary, StorageState|None, list[Event])
+        self._on_poll = on_poll
 
         # Initialise psutil handle
         if self._pid:
@@ -180,13 +189,25 @@ class ProcessMonitor:
     def attach(cls, *, pid: int | None = None, name: str | None = None, **kwargs) -> "ProcessMonitor":
         """Attach to an existing process by *pid* or *name*."""
         if pid is None and name is not None:
+            target = name.lower()
+            self_pid = os.getpid()
             # Find first matching process
             for p in psutil.process_iter(["pid", "name", "cmdline"]):
                 try:
                     info = p.info
-                    pname = info.get("name", "")
-                    cmdline = " ".join(info.get("cmdline") or [])
-                    if name in pname or name in cmdline:
+                    cand_pid = info.get("pid")
+                    if cand_pid == self_pid:
+                        continue
+
+                    pname = (info.get("name") or "").lower()
+                    cmdline = " ".join(info.get("cmdline") or []).lower()
+
+                    # Avoid attaching to this monitor CLI process when the
+                    # user passes e.g. --name training_sim.py.
+                    if "src.agent_core" in cmdline and " monitor" in cmdline:
+                        continue
+
+                    if target in pname or target in cmdline:
                         pid = info["pid"]
                         break
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -217,6 +238,9 @@ class ProcessMonitor:
                 storage = self._storage_monitor.poll_worst()
                 events = self._event_detector.detect(state, log_summary, storage)
 
+                if self._on_poll:
+                    self._on_poll(state, log_summary, storage, events)
+
                 if events and self._on_events:
                     self._on_events(events, state, log_summary, storage)
 
@@ -227,6 +251,16 @@ class ProcessMonitor:
                 time.sleep(self._interval_s)
         except KeyboardInterrupt:
             log.info("Monitor interrupted by user")
+            # If we launched the target process, Ctrl+C should stop it too.
+            if self._proc is not None and self._proc.poll() is None:
+                log.info("Terminating launched process (pid=%s)", self._proc.pid)
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    log.warning("Process did not terminate in time; killing pid=%s", self._proc.pid)
+                    self._proc.kill()
+                    self._proc.wait(timeout=3)
         finally:
             self._running = False
 
@@ -294,9 +328,14 @@ class ProcessMonitor:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
-        # Network connections
+        # Network connections — API differs across psutil versions.
         try:
-            conns = self._psutil_proc.net_connections(kind="inet")
+            # psutil >= 5.9.4 has per-process net_connections()
+            if hasattr(self._psutil_proc, "net_connections"):
+                conns = self._psutil_proc.net_connections(kind="inet")
+            else:
+                pid = self._psutil_proc.pid
+                conns = [c for c in psutil.net_connections(kind="inet") if c.pid == pid]
             state.network_connections = [
                 (c.fd, c.family, c.type, c.laddr, c.raddr, c.status)
                 for c in conns

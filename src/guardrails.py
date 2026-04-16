@@ -2,6 +2,7 @@
 
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from smolagents.monitoring import AgentLogger, LogLevel
 from smolagents.utils import AgentError
@@ -98,7 +99,8 @@ class StepCollector:
         self._trace_path = None
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            session_id = int(time.time())
+            # Use an explicit UTC timestamp in the filename for readability.
+            session_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             self._trace_path = LOGS_DIR / f"agent_trace_{session_id}.jsonl"
         except Exception:
             pass

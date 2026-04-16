@@ -1,12 +1,7 @@
-"""Model configuration for XPU_Agents.
+"""Model configuration for XPU_Agents monitor workflow.
 
-Defaults to llama.cpp SYCL server for iGPU acceleration.
-Falls back to Ollama if XPUAGENTS_BACKEND=ollama.
-
-Supported model families:
-  - Qwen3.5 (2B) — XML tool calling to avoid <think> grammar crash
-  - LFM2.5 (1.2B) — native grammar-constrained JSON tool calling (no <think> issue)
-  - Gemma 4 E2B — native grammar-constrained JSON tool calling
+Primary path: local llama.cpp SYCL server with Qwen3.5 2B.
+Fallback path: Gemini API (optional) when local inference is unavailable.
 """
 
 import json
@@ -63,23 +58,40 @@ REASONING_PARAMS = {
     "max_tokens": 1024,
 }
 
-OLLAMA_BASE = "http://localhost:11434"
 LLAMA_CPP_BASE = "http://localhost:8080/v1"
 
-# Available Ollama model IDs.
-OLLAMA_MODELS = {
-    "qwen": "qwen3.5:2b",
-    "lfm": "lfm2.5-thinking:1.2b",
-    "gemma": "gemma4:e2b",
-    # Legacy aliases
-    "2b": "qwen3.5:2b",
-    "qwen-2b": "qwen3.5:2b",
-    "lfm-1.2b": "lfm2.5-thinking:1.2b",
-    "gemma4-e2b": "gemma4:e2b",
-}
+# Default model for the primary agent pipeline (Qwen3.5 family)
+DEFAULT_MODEL_SIZE = "qwen"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
-# Default model for the primary agent pipeline (2B for best quality)
-DEFAULT_MODEL_SIZE = "2b"
+
+def _resolve_gemini_model(model_size: str | None) -> str:
+    """Resolve Gemini model aliases and environment override.
+
+    Accepted aliases:
+    - gemini, flash-lite, gemini-lite -> gemini-2.5-flash-lite
+    - flash, gemini-flash -> gemini-2.5-flash
+
+    Environment override:
+    - XPUAGENTS_GEMINI_MODEL
+    """
+    env_model = (os.environ.get("XPUAGENTS_GEMINI_MODEL") or "").strip()
+    value = (model_size or "").strip()
+    norm = value.lower()
+
+    if not value:
+        return env_model or DEFAULT_GEMINI_MODEL
+
+    if norm in {"gemini", "flash-lite", "gemini-lite"}:
+        return env_model or DEFAULT_GEMINI_MODEL
+
+    if norm in {"flash", "gemini-flash"}:
+        return "gemini-2.5-flash"
+
+    if "gemini" in norm:
+        return value
+
+    return env_model or DEFAULT_GEMINI_MODEL
 
 
 # ── Plain-text → final_answer fallback ────────────────────────────────────────
@@ -96,12 +108,12 @@ def _parse_tool_calls_with_fallback(message: ChatMessage, tool_name_key: str, to
     """
     message.role = MessageRole.ASSISTANT
     if not message.tool_calls:
-        assert message.content is not None, "Message contains no content and no tool calls"
+        raw_content = message.content if message.content is not None else ""
         # Try standard parse first
         try:
             from smolagents.models import get_tool_call_from_text, parse_json_if_needed
             message.tool_calls = [
-                get_tool_call_from_text(message.content, tool_name_key, tool_arguments_key)
+                get_tool_call_from_text(raw_content, tool_name_key, tool_arguments_key)
             ]
             for tc in message.tool_calls:
                 tc.function.arguments = parse_json_if_needed(tc.function.arguments)
@@ -109,19 +121,18 @@ def _parse_tool_calls_with_fallback(message: ChatMessage, tool_name_key: str, to
         except (ValueError, KeyError, IndexError):
             pass
         # Fallback: treat text as a direct answer
-        answer_text = message.content.strip()
-        if answer_text:
-            message.tool_calls = [
-                ChatMessageToolCall(
-                    id=str(uuid.uuid4()),
-                    type="function",
-                    function=ChatMessageToolCallFunction(
-                        name="final_answer",
-                        arguments={"answer": answer_text},
-                    ),
-                )
-            ]
-            return message
+        answer_text = raw_content.strip() or "Model produced no content; retry or fallback is required."
+        message.tool_calls = [
+            ChatMessageToolCall(
+                id=str(uuid.uuid4()),
+                type="function",
+                function=ChatMessageToolCallFunction(
+                    name="final_answer",
+                    arguments={"answer": answer_text},
+                ),
+            )
+        ]
+        return message
     # If tool_calls already present, just parse arguments
     for tc in (message.tool_calls or []):
         from smolagents.models import parse_json_if_needed
@@ -141,169 +152,6 @@ def _detect_family(model_id: str) -> str:
     if "gemma" in lower:
         return "gemma4"
     return "qwen3"
-
-
-class OllamaModel(OpenAIServerModel):
-    """Ollama model that uses the native /api/chat endpoint with think=false.
-
-    Subclasses OpenAIServerModel to reuse _prepare_completion_kwargs for
-    message cleaning and tool schema generation, but overrides generate()
-    to call Ollama's native API where the `think` parameter works.
-    """
-
-    def __init__(self, model_id: str, ollama_base: str = OLLAMA_BASE, **kwargs):
-        self.ollama_base = ollama_base.rstrip("/")
-        # Accumulated per-call timing metrics (one dict per generate() call)
-        self._call_metrics: list[dict] = []
-        # Initialize parent with /v1 for any fallback, but we won't use it
-        super().__init__(
-            model_id=model_id,
-            api_base=f"{self.ollama_base}/v1",
-            api_key="not-needed",
-            **kwargs,
-        )
-
-    def generate(
-        self,
-        messages: list[ChatMessage | dict],
-        stop_sequences: list[str] | None = None,
-        response_format: dict[str, str] | None = None,
-        tools_to_call_from: list[Tool] | None = None,
-        **kwargs,
-    ) -> ChatMessage:
-        # Use parent to clean messages and build tool schemas
-        completion_kwargs = self._prepare_completion_kwargs(
-            messages=messages,
-            stop_sequences=stop_sequences,
-            response_format=response_format,
-            tools_to_call_from=tools_to_call_from,
-            model=self.model_id,
-            custom_role_conversions=self.custom_role_conversions,
-            convert_images_to_image_urls=True,
-            **kwargs,
-        )
-
-        # Build native Ollama request
-        # Flatten content arrays → Ollama /api/chat requires string content, not
-        # the OpenAI multi-modal array format that smolagents now produces.
-        def _flatten_content(msg: dict) -> dict:
-            content = msg.get("content")
-            if isinstance(content, list):
-                parts = []
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        parts.append(part.get("text", ""))
-                    elif isinstance(part, str):
-                        parts.append(part)
-                msg = {**msg, "content": "\n".join(parts)}
-            return msg
-
-        flat_messages = [_flatten_content(m) for m in completion_kwargs["messages"]]
-
-        ollama_body = {
-            "model": completion_kwargs.get("model", self.model_id),
-            "messages": flat_messages,
-            "stream": False,
-            "think": False,
-            "options": {
-                "temperature": completion_kwargs.get("temperature", 0.7),
-                "top_p": completion_kwargs.get("top_p", 0.8),
-                "repeat_penalty": completion_kwargs.get("presence_penalty", 1.5),
-                "num_predict": completion_kwargs.get("max_tokens", 1024),
-            },
-        }
-        if "tools" in completion_kwargs:
-            ollama_body["tools"] = completion_kwargs["tools"]
-        if "stop" in completion_kwargs:
-            ollama_body["options"]["stop"] = completion_kwargs["stop"]
-
-        resp = requests.post(
-            f"{self.ollama_base}/api/chat",
-            json=ollama_body,
-            timeout=300,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-
-        msg = data.get("message", {})
-        content = msg.get("content", "") or None
-        role = msg.get("role", "assistant")
-
-        # Convert Ollama tool_calls to OpenAI format
-        tool_calls = None
-        raw_tool_calls = msg.get("tool_calls")
-        if raw_tool_calls:
-            tool_calls = []
-            for tc in raw_tool_calls:
-                fn = tc.get("function", {})
-                args = fn.get("arguments", {})
-                if isinstance(args, dict):
-                    args = json.dumps(args)
-                tool_calls.append({
-                    "id": tc.get("id", "call_0"),
-                    "type": "function",
-                    "function": {
-                        "name": fn.get("name", ""),
-                        "arguments": args,
-                    },
-                })
-
-        # Build a ChatMessage and record call-level timing metrics.
-        # Ollama returns all durations in nanoseconds.
-        prompt_tokens = data.get("prompt_eval_count", 0) or 0
-        completion_tokens = data.get("eval_count", 0) or 0
-        eval_dur_ns = data.get("eval_duration", 0) or 0
-        prompt_eval_dur_ns = data.get("prompt_eval_duration", 0) or 0
-        total_dur_ns = data.get("total_duration", 0) or 0
-        self._call_metrics.append({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "decode_tps": completion_tokens / (eval_dur_ns / 1e9) if eval_dur_ns else 0.0,
-            "prefill_tps": prompt_tokens / (prompt_eval_dur_ns / 1e9) if prompt_eval_dur_ns else 0.0,
-            "total_duration_s": total_dur_ns / 1e9,
-        })
-
-        return ChatMessage.from_dict(
-            {"role": role, "content": content, "tool_calls": tool_calls},
-            raw=data,
-            token_usage=TokenUsage(
-                input_tokens=prompt_tokens,
-                output_tokens=completion_tokens,
-            ),
-        )
-
-    def parse_tool_calls(self, message: ChatMessage) -> ChatMessage:
-        return _parse_tool_calls_with_fallback(message, self.tool_name_key, self.tool_arguments_key)
-
-    def get_run_metrics(self) -> dict:
-        """Return aggregated metrics across all generate() calls since instantiation."""
-        if not self._call_metrics:
-            return {}
-        total_prompt = sum(m["prompt_tokens"] for m in self._call_metrics)
-        total_completion = sum(m["completion_tokens"] for m in self._call_metrics)
-        total_wall_s = sum(m["total_duration_s"] for m in self._call_metrics)
-        # Weighted-average decode tok/s (weight = completion tokens per call)
-        w_decode = sum(m["completion_tokens"] for m in self._call_metrics if m["decode_tps"])
-        avg_decode = (
-            sum(m["decode_tps"] * m["completion_tokens"] for m in self._call_metrics if m["decode_tps"]) / w_decode
-            if w_decode else 0.0
-        )
-        # Weighted-average prefill tok/s (weight = prompt tokens per call)
-        w_prefill = sum(m["prompt_tokens"] for m in self._call_metrics if m["prefill_tps"])
-        avg_prefill = (
-            sum(m["prefill_tps"] * m["prompt_tokens"] for m in self._call_metrics if m["prefill_tps"]) / w_prefill
-            if w_prefill else 0.0
-        )
-        return {
-            "calls": len(self._call_metrics),
-            "prompt_tokens": total_prompt,
-            "completion_tokens": total_completion,
-            "decode_tps": avg_decode,
-            "prefill_tps": avg_prefill,
-            "total_duration_s": total_wall_s,
-            "thinking": "off (think=false)",
-            "thinking_tokens": 0,
-        }
 
 
 class LlamaCppModel(OpenAIServerModel):
@@ -412,6 +260,23 @@ class LlamaCppModel(OpenAIServerModel):
         # Strip <think>...</think> blocks (always present; may be empty)
         clean = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL).strip()
 
+        def _parse_params_loose(block: str) -> dict:
+            """Parse <parameter=...> blocks even if </parameter> tags are missing."""
+            args: dict[str, str] = {}
+            starts = list(re.finditer(r"<parameter=([^\n>]+)>\s*", block, re.DOTALL))
+            for i, m in enumerate(starts):
+                key = m.group(1).strip()
+                start = m.end()
+                end = starts[i + 1].start() if i + 1 < len(starts) else len(block)
+                val = block[start:end]
+                val = re.sub(r"</parameter>\s*$", "", val, flags=re.DOTALL)
+                val = re.sub(r"</function>\s*$", "", val, flags=re.DOTALL)
+                val = re.sub(r"</tool_call>\s*$", "", val, flags=re.DOTALL)
+                val = val.strip()
+                if val:
+                    args[key] = val
+            return args
+
         tool_calls = []
         tc_re = re.compile(
             r"<tool_call>\s*"
@@ -427,10 +292,7 @@ class LlamaCppModel(OpenAIServerModel):
         )
         for tc_m in tc_re.finditer(clean):
             fn_name = tc_m.group(1).strip()
-            args = {
-                pm.group(1).strip(): pm.group(2).strip()
-                for pm in pm_re.finditer(tc_m.group(2))
-            }
+            args = _parse_params_loose(tc_m.group(2))
             tool_calls.append({
                 "id": f"call_{len(tool_calls)}",
                 "type": "function",
@@ -447,10 +309,7 @@ class LlamaCppModel(OpenAIServerModel):
             )
             for fn_m in fn_bare_re.finditer(clean):
                 fn_name = fn_m.group(1).strip()
-                args = {
-                    pm.group(1).strip(): pm.group(2).strip()
-                    for pm in pm_re.finditer(fn_m.group(2))
-                }
+                args = _parse_params_loose(fn_m.group(2))
                 tool_calls.append({
                     "id": f"call_{len(tool_calls)}",
                     "type": "function",
@@ -458,6 +317,28 @@ class LlamaCppModel(OpenAIServerModel):
                 })
             if tool_calls:
                 remaining = fn_bare_re.sub("", clean).strip()
+
+        if not tool_calls:
+            # Fallback 1b: recover incomplete XML where </function> / </parameter> are missing.
+            fn_start_re = re.compile(r"<function=([^\n>]+)>\s*", re.DOTALL)
+            fn_starts = list(fn_start_re.finditer(clean))
+            for i, fn_m in enumerate(fn_starts):
+                fn_name = fn_m.group(1).strip()
+                start = fn_m.end()
+                end = fn_starts[i + 1].start() if i + 1 < len(fn_starts) else len(clean)
+                block = clean[start:end]
+                close_idx = block.find("</function>")
+                if close_idx >= 0:
+                    block = block[:close_idx]
+                args = _parse_params_loose(block)
+                if args:
+                    tool_calls.append({
+                        "id": f"call_{len(tool_calls)}",
+                        "type": "function",
+                        "function": {"name": fn_name, "arguments": json.dumps(args)},
+                    })
+            if tool_calls:
+                remaining = re.sub(r"<tool_call>.*", "", clean, flags=re.DOTALL).strip()
 
         if not tool_calls:
             # Fallback 2: Action: {JSON}  (smolagents-style JSON, emitted by Qwen3.5 for
@@ -482,8 +363,9 @@ class LlamaCppModel(OpenAIServerModel):
                 except (json.JSONDecodeError, KeyError, ValueError):
                     pass
 
-        # Always strip residual stray XML closing tags from the returned content
+        # Always strip residual stray XML tags from the returned content
         remaining = re.sub(r"</(?:parameter|function|tool_call)>\s*", "", remaining).strip()
+        remaining = re.sub(r"<(?:tool_call|function=[^>]+|parameter=[^>]+)>\s*", "", remaining).strip()
         return (tool_calls or None), remaining
 
     @staticmethod
@@ -741,21 +623,107 @@ class GeminiModel:
     Implements the same interface as smolagents model classes (generate, parse_tool_calls).
     """
 
-    def __init__(self, model_id: str = "gemini-2.0-flash-lite", **kwargs):
+    def __init__(self, model_id: str = DEFAULT_GEMINI_MODEL, **kwargs):
         try:
             from google import genai
         except ImportError:
             raise ImportError(
                 "google-genai is required for Gemini backend. Install with: pip install google-genai"
             )
-        api_key = os.environ.get("GOOGLE_API_KEY")
+        api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
         if not api_key:
-            raise ValueError("GOOGLE_API_KEY environment variable must be set for Gemini backend")
+            raise ValueError(
+                "Set GOOGLE_API_KEY or GEMINI_API_KEY (in .env or environment) for Gemini backend"
+            )
         self.model_id = model_id
         self._client = genai.Client(api_key=api_key)
         self._call_metrics: list[dict] = []
         self.tool_name_key = "name"
         self.tool_arguments_key = "arguments"
+
+    @staticmethod
+    def _retry_delay_from_error(exc: Exception, attempt: int) -> float | None:
+        """Return retry delay in seconds for transient Gemini errors, else None."""
+        import re
+
+        text = str(exc)
+        if " 429 " not in text and " 503 " not in text and "RESOURCE_EXHAUSTED" not in text and "UNAVAILABLE" not in text:
+            return None
+
+        # Prefer server-provided retry delay when present.
+        m = re.search(r"'retryDelay':\s*'(?P<s>\d+)s'", text)
+        if m:
+            return float(m.group("s"))
+
+        # Fallback exponential backoff with cap.
+        return min(20.0, float(2 ** attempt))
+
+    @staticmethod
+    def _extract_response_content_and_tools(response) -> tuple[str | None, list[dict] | None]:
+        """Extract text and function-call tool payloads from a Gemini SDK response."""
+        text_parts: list[str] = []
+        tool_calls: list[dict] = []
+
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            candidate = candidates[0]
+            candidate_content = getattr(candidate, "content", None)
+            parts = getattr(candidate_content, "parts", None) or []
+            for part in parts:
+                p_text = getattr(part, "text", None)
+                if p_text:
+                    text_parts.append(p_text)
+                fc = getattr(part, "function_call", None)
+                if fc:
+                    fc_args = getattr(fc, "args", None)
+                    if isinstance(fc_args, dict):
+                        fc_args_json = json.dumps(fc_args)
+                    elif fc_args:
+                        try:
+                            fc_args_json = json.dumps(dict(fc_args))
+                        except Exception:
+                            fc_args_json = "{}"
+                    else:
+                        fc_args_json = "{}"
+                    tool_calls.append({
+                        "id": f"call_{len(tool_calls)}",
+                        "type": "function",
+                        "function": {
+                            "name": getattr(fc, "name", "unknown_function"),
+                            "arguments": fc_args_json,
+                        },
+                    })
+
+        # Some SDK builds expose function calls at response-level.
+        if not tool_calls:
+            response_level_calls = getattr(response, "function_calls", None) or []
+            for fc in response_level_calls:
+                fc_args = getattr(fc, "args", None)
+                if isinstance(fc_args, dict):
+                    fc_args_json = json.dumps(fc_args)
+                elif fc_args:
+                    try:
+                        fc_args_json = json.dumps(dict(fc_args))
+                    except Exception:
+                        fc_args_json = "{}"
+                else:
+                    fc_args_json = "{}"
+                tool_calls.append({
+                    "id": f"call_{len(tool_calls)}",
+                    "type": "function",
+                    "function": {
+                        "name": getattr(fc, "name", "unknown_function"),
+                        "arguments": fc_args_json,
+                    },
+                })
+
+        content_text = "\n".join(text_parts).strip() if text_parts else None
+        if not content_text:
+            raw_text = getattr(response, "text", None)
+            if isinstance(raw_text, str) and raw_text.strip():
+                content_text = raw_text.strip()
+
+        return content_text, (tool_calls or None)
 
     def generate(
         self,
@@ -820,35 +788,37 @@ class GeminiModel:
             config.stop_sequences = stop_sequences
 
         t0 = time.monotonic()
-        response = self._client.models.generate_content(
-            model=self.model_id,
-            contents=contents,
-            config=config,
-        )
+        response = None
+        content_text: str | None = None
+        tool_calls: list[dict] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model_id,
+                    contents=contents,
+                    config=config,
+                )
+                content_text, tool_calls = self._extract_response_content_and_tools(response)
+                if content_text is None and not tool_calls:
+                    # Transient empty turns happen under load; retry before failing.
+                    if attempt < 2:
+                        time.sleep(min(6.0, 1.5 * (attempt + 1)))
+                        continue
+                    raise RuntimeError("Gemini returned no content and no tool calls")
+                break
+            except Exception as exc:
+                last_exc = exc
+                delay = self._retry_delay_from_error(exc, attempt + 1)
+                if delay is None or attempt == 2:
+                    raise
+                time.sleep(delay)
+
+        if response is None and last_exc is not None:
+            raise last_exc
+
         wall_s = time.monotonic() - t0
 
-        # Parse response
-        text_parts = []
-        tool_calls = None
-        if response.candidates:
-            candidate = response.candidates[0]
-            for part in candidate.content.parts:
-                if part.text:
-                    text_parts.append(part.text)
-                if hasattr(part, "function_call") and part.function_call:
-                    fc = part.function_call
-                    if tool_calls is None:
-                        tool_calls = []
-                    tool_calls.append({
-                        "id": f"call_{len(tool_calls)}",
-                        "type": "function",
-                        "function": {
-                            "name": fc.name,
-                            "arguments": json.dumps(dict(fc.args)) if fc.args else "{}",
-                        },
-                    })
-
-        content_text = "\n".join(text_parts) if text_parts else None
         usage = response.usage_metadata if hasattr(response, "usage_metadata") else None
         prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
         completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
@@ -884,49 +854,41 @@ def get_model(
     api_base: str | None = None,
     backend: str | None = None,
     **kwargs,
-) -> OllamaModel | OpenAIServerModel | GeminiModel:
+) -> OpenAIServerModel | GeminiModel:
     """Create a model pointing at the local inference server.
 
-    model_size can be:
-      Qwen3.5: "2b", "qwen-2b"
-      LFM2.5:  "lfm-1.2b"
-      Gemma 4: "gemma4-e2b"
-    backend can be: "ollama", "llamacpp", "gemini"
+        model_size can be:
+            local llama.cpp: "qwen" (aliases: "2b", "qwen-2b")
+            Gemini: any Gemini model id (e.g. "gemini-2.5-flash-lite")
+        backend can be: "llamacpp", "gemini"
     """
     if backend is None:
         backend = os.environ.get("XPUAGENTS_BACKEND", "llamacpp").lower()
 
     if backend == "gemini":
-        gemini_model = model_size if "/" in model_size or "gemini" in model_size else "gemini-2.0-flash-lite"
+        gemini_model = _resolve_gemini_model(model_size)
         return GeminiModel(model_id=gemini_model, **kwargs)
 
-    # Pick sampling defaults based on model family
-    family = _detect_family(model_size)
-    if family == "lfm2":
-        base_params = LFM_TOOL_PARAMS
-    elif family == "gemma4":
-        base_params = GEMMA4_TOOL_PARAMS
-    else:
-        base_params = QWEN_TOOL_PARAMS
+    if backend == "ollama":
+        raise ValueError(
+            "Ollama backend has been removed. Use backend='llamacpp' or backend='gemini'."
+        )
 
-    if backend == "llamacpp":
-        base = api_base or LLAMA_CPP_BASE
-        gguf_name = LLAMACPP_GGUF_NAMES.get(model_size, "Qwen3.5-2B-Q4_K_M.gguf")
-        merged = {**base_params, **kwargs}
-        return LlamaCppModel(
-            model_id=gguf_name,
-            llamacpp_base=base,
-            **merged,
-        )
-    else:
-        base = api_base or OLLAMA_BASE
-        model_id = OLLAMA_MODELS.get(model_size, f"qwen3.5:{model_size}")
-        merged = {**base_params, **kwargs}
-        return OllamaModel(
-            model_id=model_id,
-            ollama_base=base,
-            **merged,
-        )
+    if backend != "llamacpp":
+        raise ValueError(f"Unsupported backend '{backend}'. Use 'llamacpp' or 'gemini'.")
+
+    # Local mode is intentionally fixed to the most reliable model family.
+    if model_size not in {"qwen", "2b", "qwen-2b"}:
+        model_size = "qwen"
+
+    base = api_base or LLAMA_CPP_BASE
+    gguf_name = LLAMACPP_GGUF_NAMES.get(model_size, "Qwen3.5-2B-Q4_K_M.gguf")
+    merged = {**QWEN_TOOL_PARAMS, **kwargs}
+    return LlamaCppModel(
+        model_id=gguf_name,
+        llamacpp_base=base,
+        **merged,
+    )
 
 # llama.cpp GGUF filenames — server returns the filename as model_id
 LLAMACPP_GGUF_NAMES = {
@@ -934,12 +896,6 @@ LLAMACPP_GGUF_NAMES = {
     "qwen": "Qwen3.5-2B-Q4_K_M.gguf",
     "2b": "Qwen3.5-2B-Q4_K_M.gguf",
     "qwen-2b": "Qwen3.5-2B-Q4_K_M.gguf",
-    # LFM2.5 (LiquidAI official GGUF — LiquidAI/LFM2.5-1.2B-Instruct-GGUF)
-    "lfm": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
-    "lfm-1.2b": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
-    # Gemma 4 E2B (bartowski/google_gemma-4-E2B-it-GGUF)
-    "gemma": "gemma-4-E2B-it-Q4_K_M.gguf",
-    "gemma4-e2b": "gemma-4-E2B-it-Q4_K_M.gguf",
 }
 
 
@@ -1045,27 +1001,12 @@ def check_backend_health(backend: str, model_id: str | None = None) -> tuple[boo
             )
         except Exception as e:
             return False, f"llamacpp health check failed: {e}"
-    else:
-        # Ollama
-        try:
-            r = requests.get(f"{OLLAMA_BASE}/api/tags", timeout=3)
-            if r.status_code != 200:
-                return False, f"Ollama returned HTTP {r.status_code}"
-            if model_id:
-                available = [m["name"] for m in r.json().get("models", [])]
-                if model_id not in available:
-                    avail_str = ", ".join(f"`{m}`" for m in available) if available else "none"
-                    return False, (
-                        f"**Ollama is running but model `{model_id}` is not installed.**\n\n"
-                        f"Available: {avail_str}\n\n"
-                        f"Install it with:\n```\nollama pull {model_id}\n```"
-                    )
-            return True, "Ollama is running"
-        except requests.exceptions.ConnectionError:
-            return False, (
-                "**Ollama is not running.**\n\n"
-                "Start it with:\n```\nollama serve\n```\n"
-                "Or open the Ollama app from the system tray."
-            )
-        except Exception as e:
-            return False, f"Ollama health check failed: {e}"
+    if backend == "gemini":
+        if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
+            return True, "Gemini API key is configured"
+        return False, "Gemini API key not configured"
+
+    if backend == "ollama":
+        return False, "Ollama backend is not supported in this monitor-focused build"
+
+    return False, f"Unknown backend '{backend}'"

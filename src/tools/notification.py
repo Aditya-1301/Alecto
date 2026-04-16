@@ -6,6 +6,7 @@ Sends HTTP POST requests to a ntfy topic.  Supports public ntfy.sh
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Optional
 
@@ -21,10 +22,19 @@ class NotificationTool(Tool):
     )
     inputs = {
         "title": {"type": "string", "description": "Short notification title (e.g. 'Training Complete')"},
-        "message": {"type": "string", "description": "Notification body — concise summary of what happened"},
+        "message": {
+            "type": "string",
+            "description": "Notification body — concise summary of what happened. If omitted, title is used.",
+            "nullable": True,
+        },
         "priority": {
-            "type": "integer",
+            "type": "string",
             "description": "Urgency 1-5 (1=min, 2=low, 3=default, 4=high, 5=urgent). Use 5 for crashes.",
+            "nullable": True,
+        },
+        "status": {
+            "type": "string",
+            "description": "Optional severity/status label (SUCCESS, PARTIAL, WARNING, CRITICAL).",
             "nullable": True,
         },
         "tags": {
@@ -51,31 +61,66 @@ class NotificationTool(Tool):
         self._rate_limit_s = rate_limit_s
         # Track last send time per event-type key to enforce rate limiting
         self._last_sent: dict[str, float] = {}
+        # Audit: last HTTP response metadata (read by AuditWriter)
+        self._last_http_status: int | None = None
+        self._last_response_body: str | None = None
 
     def forward(
         self,
         title: str,
-        message: str,
-        priority: Optional[int] = None,
+        message: Optional[str] = None,
+        priority: Optional[str] = None,
+        status: Optional[str] = None,
         tags: Optional[str] = None,
     ) -> str:
+        # Recover from malformed model output where message is appended into title as XML-like text.
+        raw_title = str(title or "").strip()
+        raw_message = str(message or "").strip()
+        if "<parameter=message>" in raw_title and not raw_message:
+            parts = raw_title.split("<parameter=message>", 1)
+            raw_title = parts[0].strip()
+            raw_message = parts[1].strip()
+
+        # Notification headers reject newlines/control chars.
+        clean_title = re.sub(r"[\r\n\t]+", " ", raw_title).strip()
+        clean_title = re.sub(r"\s+", " ", clean_title)
+        clean_message = re.sub(r"[\r\n\t]+", " ", raw_message).strip()
+        clean_message = re.sub(r"\s+", " ", clean_message)
+        if not clean_title:
+            clean_title = "Monitor event"
+
         # Rate limiting: key on (title) to avoid spamming same event
-        rate_key = title.strip().lower()
+        rate_key = clean_title.lower()
         now = time.time()
         last = self._last_sent.get(rate_key, 0)
         if now - last < self._rate_limit_s:
-            return f"Rate limited — notification '{title}' was sent {now - last:.0f}s ago (limit: {self._rate_limit_s:.0f}s)"
+            return f"Rate limited — notification '{clean_title}' was sent {now - last:.0f}s ago (limit: {self._rate_limit_s:.0f}s)"
 
         headers = {
-            "Title": title[:256],
+            "Title": clean_title[:256],
         }
+        # Tolerate LLM argument formats: priority as string and/or status label.
+        pri_val: int | None = None
         if priority is not None:
-            headers["Priority"] = str(max(1, min(5, int(priority))))
+            try:
+                pri_val = int(str(priority).strip())
+            except (TypeError, ValueError):
+                pri_val = None
+        if pri_val is None and status:
+            pri_val = {
+                "SUCCESS": 2,
+                "PARTIAL": 3,
+                "WARNING": 3,
+                "CRITICAL": 5,
+                "INFO": 1,
+            }.get(str(status).strip().upper())
+        if pri_val is not None:
+            headers["Priority"] = str(max(1, min(5, pri_val)))
         if tags:
             headers["Tags"] = tags
 
         url = f"{self._server}/{self._topic}"
-        body = message[:4096]  # ntfy max message length
+        body = (clean_message or clean_title or "Monitor event").strip()[:4096]  # ntfy max message length
 
         try:
             resp = requests.post(
@@ -87,6 +132,10 @@ class NotificationTool(Tool):
             )
             resp.raise_for_status()
             self._last_sent[rate_key] = now
-            return f"Notification sent: {title}"
+            self._last_http_status = resp.status_code
+            self._last_response_body = resp.text[:512]
+            return f"Notification sent: {clean_title}"
         except requests.RequestException as e:
+            self._last_http_status = getattr(getattr(e, "response", None), "status_code", None)
+            self._last_response_body = str(e)[:512]
             return f"Notification failed: {e}"

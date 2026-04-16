@@ -22,6 +22,7 @@ from src.tools.shell_command import (
     _IS_WINDOWS,
 )
 from src.tools.file_read import FileReadTool, ALLOWED_ROOTS
+from src.tools.report import ReportWriterTool
 from src.tools.sandbox import (
     SandboxWriteTool,
     SandboxDeleteTool,
@@ -328,3 +329,49 @@ class TestSandboxTools:
         result = _resolve_sandbox_path("subfolder/file.txt")
         assert result is not None
         assert str(SANDBOX_ROOT.resolve()) in str(result)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ReportWriterTool
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestReportWriterTool:
+    def test_normalizes_thin_body_with_required_sections(self, tmp_path):
+        tool = ReportWriterTool(reports_dir=str(tmp_path))
+        result = tool.forward(
+            process_name="python train.py",
+            status="WARNING",
+            title="Training anomaly",
+            body="Loss diverged and process exited.",
+        )
+
+        assert "Report written:" in result
+        created_path = result.split("Report written:", 1)[1].strip()
+        text = pathlib.Path(created_path).read_text(encoding="utf-8")
+        assert "## Executive Summary" in text
+        assert "## Evidence" in text
+        assert "## Recommended Actions (Next 15 Minutes)" in text
+
+    def test_preserves_full_structured_body(self, tmp_path):
+        tool = ReportWriterTool(reports_dir=str(tmp_path))
+        body = "\n\n".join(
+            [
+                "## Executive Summary\nAll checks passed.",
+                "## What Happened (Timeline)\n- Step 1 completed.",
+                "## Evidence\n- exit_code=0",
+                "## Likely Root Cause\n- N/A",
+                "## Impact\n- None",
+                "## Recommended Actions (Next 15 Minutes)\n1. No action.",
+                "## Follow-up Prevention\n- Keep current checks.",
+            ]
+        )
+        result = tool.forward(
+            process_name="python clean_success.py",
+            status="SUCCESS",
+            title="Success",
+            body=body,
+        )
+        created_path = result.split("Report written:", 1)[1].strip()
+        text = pathlib.Path(created_path).read_text(encoding="utf-8")
+        assert "All checks passed." in text
+        assert "## Follow-up Prevention" in text

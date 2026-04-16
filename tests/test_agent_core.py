@@ -1,228 +1,198 @@
-"""Unit tests for agent_core.build_agent().
+"""Unit tests for monitor-focused src.agent_core."""
 
-Verifies agent construction, tool lists, and configuration.
-No live backend required.
-"""
+from __future__ import annotations
+
+import os
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import patch, MagicMock
 
-from smolagents import ToolCallingAgent
-
-from src.agent_core import build_agent, classify_difficulty, DIFFICULTY_MAX_STEPS
-from src.guardrails import LoopDetector, StepCollector
-from src.tools.web_search import WebSearchTool
-from src.tools.shell_command import ShellCommandTool
-from src.tools.file_read import FileReadTool
-from src.tools.sandbox import SandboxWriteTool, SandboxDeleteTool, SandboxExecuteTool
+import src.agent_core as agent_core
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# build_agent — structure and configuration
-# ─────────────────────────────────────────────────────────────────────────────
+class TestSanitizeProcessName:
+    def test_python_script_name_used(self):
+        assert agent_core._sanitize_process_name("python train_model.py") == "train_model"
 
-class TestBuildAgent:
-    def test_returns_tool_calling_agent(self):
-        agent = build_agent(model_size="2b", backend="ollama")
-        assert isinstance(agent, ToolCallingAgent)
+    def test_empty_command_defaults_unknown(self):
+        assert agent_core._sanitize_process_name("") == "unknown"
 
-    def test_max_steps_is_6(self):
-        agent = build_agent(model_size="2b", backend="ollama")
-        assert agent.max_steps == 6
 
-    def test_default_tools_present(self):
-        agent = build_agent(model_size="2b", backend="ollama", enable_web_search=True, enable_sandbox=True)
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "web_search" in tool_names
-        assert "run_shell" in tool_names
-        assert "read_file" in tool_names
-        assert "sandbox_write" in tool_names
-        assert "sandbox_delete" in tool_names
-        assert "sandbox_run_script" in tool_names
+class TestFallbackNotification:
+    def test_send_ntfy_fallback_success(self):
+        with patch("requests.post") as mock_post:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            mock_post.return_value = resp
 
-    def test_web_search_excluded(self):
-        agent = build_agent(model_size="2b", backend="ollama", enable_web_search=False)
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "web_search" not in tool_names
+            msg, status = agent_core._send_ntfy_fallback(
+                server="https://ntfy.sh",
+                topic="xpu-monitor",
+                title="Done",
+                message="completed",
+                priority=3,
+                tags="white_check_mark",
+            )
 
-    def test_sandbox_excluded(self):
-        agent = build_agent(model_size="2b", backend="ollama", enable_sandbox=False)
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "sandbox_write" not in tool_names
-        assert "sandbox_delete" not in tool_names
-        assert "sandbox_run_script" not in tool_names
+        assert "Fallback notification sent" in msg
+        assert status == 200
 
-    def test_core_tools_always_present(self):
-        """ShellCommandTool and FileReadTool are always included."""
-        agent = build_agent(
-            model_size="2b", backend="ollama",
-            enable_web_search=False, enable_sandbox=False,
+    def test_send_ntfy_fallback_failure(self):
+        import requests
+
+        with patch("requests.post", side_effect=requests.RequestException("boom")):
+            msg, status = agent_core._send_ntfy_fallback(
+                server="https://ntfy.sh",
+                topic="xpu-monitor",
+                title="Fail",
+                message="error",
+                priority=5,
+                tags="rotating_light",
+            )
+
+        assert "Fallback notification failed" in msg
+        assert status is None
+
+
+class TestFallbackReport:
+    def test_write_report_fallback_creates_file(self, tmp_path):
+        out = agent_core._write_report_fallback(
+            reports_dir=str(tmp_path),
+            process_name="python train.py",
+            status="SUCCESS",
+            title="Monitor event summary",
+            body="Hello",
         )
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "run_shell" in tool_names
-        assert "read_file" in tool_names
+        assert "Fallback report written:" in out
+        created_path = out.split("written:", 1)[1].strip()
+        assert os.path.exists(created_path)
 
-    def test_sysadmin_profile(self):
-        agent = build_agent(profile="sysadmin")
-        tool_names = {t.name for t in agent.tools.values()}
-        assert "run_shell" in tool_names
-        assert "read_file" in tool_names
-        assert "sandbox_write" not in tool_names
-        assert "web_search" not in tool_names
 
-    def test_developer_profile(self):
-        agent = build_agent(profile="developer")
-        tool_names = {t.name for t in agent.tools.values()}
-        # developer: shell + read + full sandbox (no web search)
-        assert "run_shell" in tool_names
-        assert "read_file" in tool_names
-        assert "sandbox_write" in tool_names
-        assert "web_search" not in tool_names
+class TestGeminiKeyDetection:
+    def test_has_gemini_key_false(self, monkeypatch):
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        assert agent_core._has_gemini_key() is False
 
-    def test_researcher_profile(self):
-        agent = build_agent(profile="researcher")
-        tool_names = {t.name for t in agent.tools.values()}
-        # researcher: web + read + write/delete sandbox (no shell, no execute)
-        assert "web_search" in tool_names
-        assert "read_file" in tool_names
-        assert "sandbox_write" in tool_names
-        assert "run_shell" not in tool_names
-        assert "sandbox_run_script" not in tool_names
+    def test_has_gemini_key_true(self, monkeypatch):
+        monkeypatch.setenv("GOOGLE_API_KEY", "x")
+        assert agent_core._has_gemini_key() is True
 
-    def test_step_collector_attached(self):
-        agent = build_agent(model_size="2b", backend="ollama")
-        assert hasattr(agent, "_step_collector")
-        assert isinstance(agent._step_collector, StepCollector)
 
-    def test_extra_step_callbacks_included(self):
-        extra_called = []
+class _FakeProgress:
+    def __init__(self, current=0, total=0, pct=0.0):
+        self.current = current
+        self.total = total
+        self.pct = pct
 
-        class ExtraCallback:
-            def __call__(self, step):
-                extra_called.append(step)
 
-        extra = ExtraCallback()
-        agent = build_agent(
-            model_size="2b", backend="ollama",
-            extra_step_callbacks=[extra],
+class _FakeLogSummary:
+    def __init__(self):
+        self.total_lines = 10
+        self.error_count = 1
+        self.warning_count = 2
+        self.test_passes = 5
+        self.test_failures = 1
+        self.test_skipped = 0
+        self.exit_code = None
+        self.keyword_hits = ["oom"]
+        self.metrics = {"loss": 1.23}
+        self.progress = _FakeProgress(current=2, total=4, pct=50.0)
+        self.error_lines = ["RuntimeError: CUDA out of memory"]
+        self.warning_lines = ["warning line"]
+        self.tracebacks = ["Traceback..."]
+
+    def for_llm(self):
+        return "compact log view"
+
+
+class _FakeState:
+    def __init__(self):
+        self.command = "python train.py"
+        self.pid = 123
+        self.elapsed_s = 12.5
+        self.cpu_pct = 9.5
+        self.rss_bytes = 100_000_000
+        self.peak_rss_bytes = 150_000_000
+        self.process_exited = True
+        self.exit_code = 1
+        self.child_pids = [99]
+        self.network_connections = [("127.0.0.1", 8080)]
+
+
+class _FakeEventType:
+    value = "PROCESS_EXITED"
+
+
+class _FakeSeverity:
+    name = "CRITICAL"
+
+
+class _FakeEvent:
+    def __init__(self):
+        self.severity = _FakeSeverity()
+        self.event_type = _FakeEventType()
+        self.message = "Process exited with non-zero code 1"
+        self.details = {"exit_code": 1}
+
+
+class _FakeStorage:
+    def __init__(self):
+        self.path = "D:/XPU_Agents"
+        self.usage_pct = 73.4
+        self.free_bytes = 12_000_000_000
+        self.write_rate_bytes_s = 1024.0
+
+
+class TestMonitorObservationBuilder:
+    def test_build_monitor_observation_includes_structured_json_and_logs(self):
+        text = agent_core._build_monitor_observation(
+            state=_FakeState(),
+            filtered_events=[_FakeEvent()],
+            log_summary=_FakeLogSummary(),
+            storage=_FakeStorage(),
         )
-        # smolagents CallbackRegistry._callbacks is {StepType: [cb, ...]}
-        raw = getattr(agent.step_callbacks, "_callbacks", {})
-        all_cbs = [cb for cbs in raw.values() for cb in cbs]
-        assert extra in all_cbs
+        assert "MONITOR_CONTEXT_JSON:" in text
+        assert "PROCESS_EXITED" in text
+        assert "RuntimeError: CUDA out of memory" in text
+        assert "RAW_LOG_VIEW:" in text
+        assert "compact log view" in text
 
-    def test_lfm_model_builds_agent(self):
-        """Agent can be built with LFM2.5 model without error."""
-        agent = build_agent(model_size="lfm-1.2b", backend="ollama")
-        assert isinstance(agent, ToolCallingAgent)
 
-    def test_llamacpp_backend_builds_agent(self):
-        agent = build_agent(model_size="2b", backend="llamacpp")
-        assert isinstance(agent, ToolCallingAgent)
-
-    def test_system_prompt_set(self):
-        from src.prompts import TOOL_CALL_SYSTEM_PROMPT
-        agent = build_agent(model_size="2b", backend="ollama")
-        # smolagents stores it as agent.prompt_templates or agent.instructions
-        # (attribute name varies by version; check both)
-        prompt_text = (
-            getattr(agent, "instructions", None)
-            or getattr(agent, "system_prompt", None)
-            or ""
+class TestParseArgs:
+    def test_parse_launch(self, monkeypatch):
+        monkeypatch.setattr(
+            "sys.argv",
+            ["agent_core.py", "--launch", "python", "script.py", "--interval", "2"],
         )
-        # Allow for the case where instructions is embedded in prompt_templates
-        if not prompt_text:
-            pt = getattr(agent, "prompt_templates", {})
-            prompt_text = pt.get("system_prompt", "") or ""
-        assert isinstance(TOOL_CALL_SYSTEM_PROMPT, str)
-        assert len(TOOL_CALL_SYSTEM_PROMPT) > 0
+        args = agent_core._parse_args()
+        assert args.launch == ["python", "script.py"]
+        assert args.interval == 2
+
+    def test_parse_pid(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["agent_core.py", "--pid", "123"])
+        args = agent_core._parse_args()
+        assert args.pid == 123
+
+    def test_legacy_monitor_prefix_supported(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["agent_core.py", "monitor", "--pid", "42"])
+        args = agent_core._parse_args()
+        assert args.pid == 42
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Configuration constants (sanity checks)
-# ─────────────────────────────────────────────────────────────────────────────
+class TestBuildMonitorAgent:
+    @pytest.fixture(autouse=True)
+    def _skip_if_no_smolagents(self):
+        pytest.importorskip("smolagents", reason="smolagents not installed")
 
-class TestConfigConstants:
-    def test_max_tokens_in_qwen_params(self):
-        from src.models import QWEN_TOOL_PARAMS
-        assert QWEN_TOOL_PARAMS["max_tokens"] == 1024
-
-    def test_max_tokens_in_lfm_params(self):
-        from src.models import LFM_TOOL_PARAMS
-        assert LFM_TOOL_PARAMS["max_tokens"] == 1024
-
-    def test_primary_model_is_2b(self):
-        from src.models import DEFAULT_MODEL_SIZE
-        assert DEFAULT_MODEL_SIZE == "2b"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# classify_difficulty
-# ─────────────────────────────────────────────────────────────────────────────
-
-class _FakeModel:
-    """Stub model that returns a preset content string."""
-
-    def __init__(self, response_text: str):
-        self._response_text = response_text
-
-    def generate(self, messages, **kwargs):
-        from smolagents.models import ChatMessage, MessageRole
-        return ChatMessage(role=MessageRole.ASSISTANT, content=self._response_text)
-
-
-class TestClassifyDifficulty:
-    def test_returns_easy_for_easy_response(self):
-        model = _FakeModel("easy")
-        assert classify_difficulty(model, "What year did WWII end?") == "easy"
-
-    def test_returns_moderate_for_moderate_response(self):
-        model = _FakeModel("moderate")
-        assert classify_difficulty(model, "Compare Python and Java") == "moderate"
-
-    def test_returns_difficult_for_difficult_response(self):
-        model = _FakeModel("difficult")
-        assert classify_difficulty(model, "Build a web scraper") == "difficult"
-
-    def test_case_insensitive(self):
-        model = _FakeModel("Easy")
-        assert classify_difficulty(model, "anything") == "easy"
-
-    def test_partial_match_works(self):
-        # Model might say "This task is easy." — we match on substring
-        model = _FakeModel("This task is easy.")
-        assert classify_difficulty(model, "x") == "easy"
-
-    def test_difficult_matched_before_moderate_in_ambiguous_output(self):
-        # If model says 'moderately difficult', 'difficult' should win (longest key first)
-        model = _FakeModel("moderately difficult")
-        assert classify_difficulty(model, "x") == "difficult"
-
-    def test_exception_returns_easy(self):
-        # If model raises, default is 'easy' (most conservative)
-        class BrokenModel:
-            def generate(self, messages, **kwargs):
-                raise RuntimeError("server down")
-
-        assert classify_difficulty(BrokenModel(), "anything") == "easy"
-
-    def test_empty_response_returns_easy(self):
-        model = _FakeModel("")
-        assert classify_difficulty(model, "x") == "easy"
-
-    def test_none_content_returns_easy(self):
-        from smolagents.models import ChatMessage, MessageRole
-
-        class NoneContentModel:
-            def generate(self, messages, **kwargs):
-                return ChatMessage(role=MessageRole.ASSISTANT, content=None)
-
-        assert classify_difficulty(NoneContentModel(), "x") == "easy"
-
-    def test_difficulty_max_steps_values(self):
-        assert DIFFICULTY_MAX_STEPS["easy"] == 2
-        assert DIFFICULTY_MAX_STEPS["moderate"] == 4
-        assert DIFFICULTY_MAX_STEPS["difficult"] == 6
-
-    def test_all_known_labels_in_max_steps(self):
-        for label in ("easy", "moderate", "difficult"):
-            assert label in DIFFICULTY_MAX_STEPS
+    def test_build_monitor_agent_returns_agent(self):
+        with patch("src.models.get_model") as mock_get_model:
+            mock_get_model.return_value = MagicMock()
+            agent = agent_core.build_monitor_agent(
+                backend="llamacpp",
+                ntfy_topic="xpu-monitor",
+                ntfy_server="https://ntfy.sh",
+                reports_dir="reports",
+            )
+        assert agent is not None

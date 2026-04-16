@@ -11,19 +11,26 @@ PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
-        "integration: requires live Ollama or llama.cpp backend (skip with -m 'not integration')",
+        "integration: requires live llama.cpp backend (skip with -m 'not integration')",
     )
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
-def skip_if_no_backend(backend: str = "ollama") -> None:
+def skip_if_no_backend(backend: str = "llamacpp") -> None:
     """Skip the current test if the specified backend is unreachable."""
     import requests
 
-    if backend == "ollama":
-        url = "http://localhost:11434/api/tags"
-    else:
+    if backend == "llamacpp":
         url = "http://localhost:8080/health"
+    elif backend == "gemini":
+        import os
+        if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
+            return
+        pytest.skip("gemini backend requested but GOOGLE_API_KEY/GEMINI_API_KEY is not set")
+        return
+    else:
+        pytest.skip(f"Unknown backend '{backend}'")
+        return
 
     try:
         r = requests.get(url, timeout=2)

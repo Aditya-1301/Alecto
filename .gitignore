@@ -22,3 +22,9 @@ deprecated/
 logs/
 llama.cpp/
 .env
+reports/
+
+# Generated test workload outputs
+tests/workloads/*.log
+tests/workloads/tmp_*/
+old_logs/

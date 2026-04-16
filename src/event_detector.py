@@ -98,13 +98,15 @@ class EventDetector:
         self.storage_threshold_pct = storage_threshold_pct
         self.max_duration_s = max_duration_s
         self.expected_outputs = expected_outputs or []
-        self.allowed_child_names = allowed_child_names or set()
+        self.allowed_child_names = {name.lower() for name in (allowed_child_names or set())}
 
         # Internal state across polls
         self._rss_history: list[float] = []
         self._prev_children: set[int] = set()
         self._prev_connections: set[tuple] = set()
         self._storage_rate_history: list[float] = []
+        self._seen_log_errors = 0
+        self._seen_test_failures = 0
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -117,15 +119,17 @@ class EventDetector:
         """Return all events detected for the current poll cycle."""
         events: list[Event] = []
 
+        # Update log-derived state first so process-exit classification can
+        # account for failures/errors observed in earlier polls.
+        if log_summary is not None:
+            self._check_log_errors(log_summary, events)
+            self._check_test_failures(log_summary, events)
+
         self._check_process_exit(state, log_summary, events)
         self._check_timeout(state, events)
         self._check_children(state, events)
         self._check_network(state, events)
         self._check_memory_leak(state, events)
-
-        if log_summary is not None:
-            self._check_log_errors(log_summary, events)
-            self._check_test_failures(log_summary, events)
 
         if storage is not None:
             self._check_storage(storage, events)
@@ -144,8 +148,10 @@ class EventDetector:
             return
 
         exit_code = state.exit_code
-        has_test_failures = log_summary is not None and log_summary.test_failures > 0
-        has_log_errors = log_summary is not None and log_summary.error_count > 0
+        current_test_failures = getattr(log_summary, "test_failures", 0) if log_summary is not None else 0
+        current_log_errors = getattr(log_summary, "error_count", 0) if log_summary is not None else 0
+        has_test_failures = (current_test_failures > 0) or (self._seen_test_failures > 0)
+        has_log_errors = (current_log_errors > 0) or (self._seen_log_errors > 0)
         missing = self._find_missing_outputs(state)
 
         # Crashed (signal / negative exit / OOM markers)
@@ -185,11 +191,12 @@ class EventDetector:
             return
 
         if has_log_errors:
+            total_errors = self._seen_log_errors + current_log_errors
             events.append(Event(
                 event_type=EventType.PROCESS_EXITED,
                 severity=Severity.PARTIAL,
-                message=f"Process completed (exit 0) with {log_summary.error_count} error(s) in logs",
-                details={"exit_code": 0, "log_errors": log_summary.error_count},
+                message=f"Process completed (exit 0) with {total_errors} error(s) in logs",
+                details={"exit_code": 0, "log_errors": total_errors},
             ))
             return
 
@@ -217,9 +224,12 @@ class EventDetector:
         new_pids = current_pids - self._prev_children
         self._prev_children = current_pids
 
+        if "*" in self.allowed_child_names:
+            return
+
         for pid in new_pids:
             name = state.child_names.get(pid, "<unknown>")
-            if name not in self.allowed_child_names:
+            if name.lower() not in self.allowed_child_names:
                 events.append(Event(
                     event_type=EventType.SUBPROCESS_SPAWNED,
                     severity=Severity.WARNING,
@@ -260,6 +270,7 @@ class EventDetector:
 
     def _check_log_errors(self, log_summary: "LogSummary", events: list[Event]) -> None:
         if log_summary.error_count > 0:
+            self._seen_log_errors += log_summary.error_count
             events.append(Event(
                 event_type=EventType.LOG_ERROR,
                 severity=Severity.WARNING,
@@ -269,6 +280,7 @@ class EventDetector:
 
     def _check_test_failures(self, log_summary: "LogSummary", events: list[Event]) -> None:
         if log_summary.test_failures > 0:
+            self._seen_test_failures += log_summary.test_failures
             events.append(Event(
                 event_type=EventType.TEST_FAILURE,
                 severity=Severity.WARNING,

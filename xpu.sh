@@ -4,18 +4,13 @@
 #  Place: project root  (XPU_Agents/xpu.sh)
 #
 #  Usage:
-#    ./xpu.sh                     Start server + TUI  (default)
-#    ./xpu.sh tui                 Start server + TUI
-#    ./xpu.sh web                 Start server + web UI
+#    ./xpu.sh                     Show help
 #    ./xpu.sh server              Start server only (foreground)
 #    ./xpu.sh server --think      Server with thinking mode enabled
+#    ./xpu.sh monitor [args...]   Start server + monitoring dashboard
 #
-#  Extra flags forwarded to TUI / web:
-#    --model-size 2b|lfm-1.2b|gemma4-e2b
-#    --backend    ollama|llamacpp
-#    --no-web-search
-#    --no-sandbox
-#    --port NNNN                  (web only)
+#  Extra flags forwarded to monitor:
+#    --llm-mode local|local-then-gemini|deterministic
 #
 #  Configuration (edit these paths for your system):
 #    LLAMA_SERVER  — path to the llama-server binary
@@ -93,10 +88,9 @@ fi
 mkdir -p "${LOGS_DIR}"
 
 # ── Parse subcommand ─────────────────────────────────────────
-MODE="tui"
-if [[ "${1:-}" == "tui"    ]]; then MODE="tui";    shift; fi
-if [[ "${1:-}" == "web"    ]]; then MODE="web";    shift; fi
-if [[ "${1:-}" == "server" ]]; then MODE="server"; shift; fi
+MODE="help"
+if [[ "${1:-}" == "server"  ]]; then MODE="server";  shift; fi
+if [[ "${1:-}" == "monitor" ]]; then MODE="monitor"; shift; fi
 
 # ── Parse --think flag and collect remaining args ────────────
 THINK_FLAG=""
@@ -115,6 +109,28 @@ if [[ -n "${THINK_FLAG}" ]]; then
     export REASONING=""
 else
     export REASONING="--reasoning-format none"
+fi
+
+# ── Help mode ─────────────────────────────────────────────────
+if [[ "${MODE}" == "help" ]]; then
+    echo ""
+    echo "  XPU_Agents - local monitoring and telemetry CLI"
+    echo ""
+    echo "  Usage:"
+    echo "    ./xpu.sh server                   Start llama-server (foreground)"
+    echo "    ./xpu.sh server --think           Server with thinking mode"
+    echo "    ./xpu.sh monitor [args...]        Start server + monitoring dashboard"
+    echo ""
+    echo "  Monitor example:"
+    echo "    ./xpu.sh monitor --launch python my_script.py --interval 5"
+    echo "    ./xpu.sh monitor --pid 1234 --log output.log --keyword ERROR"
+    echo ""
+    echo "  Direct monitor CLI:"
+    echo "    python -m src.agent_core --launch python script.py"
+    echo "    python -m src.agent_core --pid 1234"
+    echo "    python -m src.agent_core --name train.py"
+    echo ""
+    exit 0
 fi
 
 # ── Server-only mode (foreground) ────────────────────────────
@@ -142,7 +158,7 @@ if [[ "${MODE}" == "server" ]]; then
         --jinja ${REASONING} --timeout 120
 fi
 
-# ── TUI / web: start server in background ────────────────────
+# ── Monitor mode: start server in background ─────────────────
 # Kill any stale server from a previous session
 pkill -f "llama-server" 2>/dev/null || true
 sleep 1
@@ -153,7 +169,7 @@ echo ""
 
 {
     echo ""
-    echo "====== XPU_Agents server start $(date) ======"
+    echo "====== XPU_Agents server start $(date) [monitor mode] ======"
     echo "  Model   : ${MODEL}"
     echo "  Context : 65536 tokens"
     if [[ -n "${THINK_FLAG}" ]]; then
@@ -217,11 +233,9 @@ while true; do
     sleep 2
 done
 
-# ── Launch TUI or web UI ──────────────────────────────────────
+# ── Launch monitor ─────────────────────────────────────────────
 cd "${PROJECT}"
-if [[ "${MODE}" == "tui" ]]; then
-    uv run --project "${PROJECT}" python -m src.agent_core --tui "${PY_ARGS[@]}"
-elif [[ "${MODE}" == "web" ]]; then
-    echo "  Opening: http://localhost:7860"
-    uv run --project "${PROJECT}" python -m src.agent_core --web "${PY_ARGS[@]}"
-fi
+uv run --project "${PROJECT}" python -m src.agent_core monitor "${PY_ARGS[@]}"
+
+# ── Clean up server ──────────────────────────────────────────
+kill "${SERVER_PID}" 2>/dev/null || true

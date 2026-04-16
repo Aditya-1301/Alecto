@@ -275,6 +275,34 @@ class TestEventDetector:
         types = [e.event_type for e in events]
         assert EventType.TEST_FAILURE in types
 
+    def test_subprocess_spawn_warning_when_not_allowed(self):
+        ed = EventDetector()
+        state = self._make_state(
+            child_pids=[2222],
+            child_names={2222: "python.exe"},
+        )
+        events = ed.detect(state, LogSummary(), None)
+        types = [e.event_type for e in events]
+        assert EventType.SUBPROCESS_SPAWNED in types
+
+    def test_subprocess_spawn_suppressed_when_allowed(self):
+        ed = EventDetector(allowed_child_names={"python.exe"})
+        state = self._make_state(
+            child_pids=[2222],
+            child_names={2222: "Python.EXE"},
+        )
+        events = ed.detect(state, LogSummary(), None)
+        assert all(e.event_type != EventType.SUBPROCESS_SPAWNED for e in events)
+
+    def test_subprocess_spawn_suppressed_with_wildcard(self):
+        ed = EventDetector(allowed_child_names={"*"})
+        state = self._make_state(
+            child_pids=[3333],
+            child_names={3333: "unknown_child.exe"},
+        )
+        events = ed.detect(state, LogSummary(), None)
+        assert all(e.event_type != EventType.SUBPROCESS_SPAWNED for e in events)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # NotificationTool
@@ -309,6 +337,28 @@ class TestNotificationTool:
             r2 = tool.forward("Same Title", "msg 2")
         assert "sent" in r1.lower()
         assert "rate limited" in r2.lower()
+
+    def test_sanitizes_embedded_message_in_title(self):
+        from src.tools.notification import NotificationTool
+        tool = NotificationTool(topic="test-topic", rate_limit_s=0)
+        malformed_title = (
+            "Training Run Completed Successfully\n"
+            "<parameter=message>\n"
+            "Process completed with exit code 0"
+        )
+        with patch("src.tools.notification.requests.post") as mock_post:
+            mock_resp = MagicMock()
+            mock_resp.raise_for_status = MagicMock()
+            mock_post.return_value = mock_resp
+            result = tool.forward(malformed_title, status="SUCCESS")
+
+        assert "sent" in result.lower()
+        call = mock_post.call_args
+        headers = call.kwargs["headers"]
+        body = call.kwargs["data"].decode("utf-8")
+        assert "\n" not in headers["Title"]
+        assert "<parameter=message>" not in headers["Title"]
+        assert "Process completed with exit code 0" in body
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -367,7 +417,9 @@ class TestBuildMonitorAgent:
 
     def test_returns_agent_with_correct_tools(self):
         from src.agent_core import build_monitor_agent
-        agent = build_monitor_agent(model_size="2b", backend="ollama")
+        with patch("src.models.get_model") as mock_get_model:
+            mock_get_model.return_value = MagicMock()
+            agent = build_monitor_agent(backend="llamacpp")
         tool_names = {t.name for t in agent.tools.values()}
         assert "send_notification" in tool_names
         assert "write_report" in tool_names
@@ -375,5 +427,7 @@ class TestBuildMonitorAgent:
     def test_uses_monitor_prompt(self):
         from src.agent_core import build_monitor_agent
         from src.prompts import MONITOR_SYSTEM_PROMPT
-        agent = build_monitor_agent(model_size="2b", backend="ollama")
+        with patch("src.models.get_model") as mock_get_model:
+            mock_get_model.return_value = MagicMock()
+            agent = build_monitor_agent(backend="llamacpp")
         assert agent.instructions == MONITOR_SYSTEM_PROMPT

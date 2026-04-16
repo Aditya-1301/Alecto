@@ -2,22 +2,17 @@
 chcp 65001 >nul
 setlocal enabledelayedexpansion
 REM ============================================================
-REM  XPU_Agents — unified launcher
+REM  XPU_Agents - unified launcher
 REM  Place: project root  (D:\XPU_Agents\xpu.bat)
 REM
 REM  Usage:
-REM    xpu                          Start server + TUI  (default)
-REM    xpu tui                      Start server + TUI
-REM    xpu web                      Start server + web UI
+REM    xpu                          Show help
 REM    xpu server                   Start server only (current window)
 REM    xpu server --think           Server with thinking mode enabled
+REM    xpu monitor [args...]        Start server + monitoring dashboard
 REM
-REM  Extra flags forwarded to TUI / web:
-REM    --model-size 2b|lfm-1.2b|gemma4-e2b
-REM    --backend    ollama|llamacpp
-REM    --no-web-search
-REM    --no-sandbox
-REM    --port NNNN                  (web only)
+REM  Extra flags forwarded to monitor:
+REM    --llm-mode local|local-then-gemini|deterministic
 REM
 REM  GPU timeout (TDR) management:
 REM    Windows TDR has no per-process scope. This script approximates
@@ -66,10 +61,9 @@ REM Use a separate log file from xpu.sh to avoid WSL/Windows file-lock conflicts
 set SERVER_LOG=%PROJECT%\logs\server-win.log
 
 REM ── 1. Parse subcommand (first positional arg) ───────────────
-set MODE=tui
-if /i "%~1"=="tui"    ( set MODE=tui    & shift )
-if /i "%~1"=="web"    ( set MODE=web    & shift )
-if /i "%~1"=="server" ( set MODE=server & shift )
+set MODE=help
+if /i "%~1"=="server"  ( set "MODE=server" & shift )
+if /i "%~1"=="monitor" ( set "MODE=monitor" & shift )
 
 REM ── 2. Split remaining args: strip --think, collect the rest ─
 set THINK_FLAG=
@@ -85,15 +79,47 @@ shift
 goto :args_loop
 :args_done
 
-REM ── 3. Session-scoped TDR management ────────────────────────
-REM    A small elevated watcher sets TdrDelay=60 for this session,
-REM    then restores Windows default on exit. Single UAC prompt.
+REM ── Dispatch by mode (goto avoids labels-inside-if-blocks bug) ──
+if /i "%MODE%"=="monitor" goto :mode_monitor
+if /i "%MODE%"=="server"  goto :mode_server
+goto :mode_help
+
+
+REM ================================================================
+REM  HELP
+REM ================================================================
+:mode_help
+echo.
+echo  XPU_Agents - local monitoring and telemetry CLI for Intel iGPU
+echo.
+echo  Usage:
+echo    xpu server                   Start llama-server (foreground)
+echo    xpu server --think           Server with thinking mode
+echo    xpu monitor [args...]        Start server + monitoring dashboard
+echo.
+echo  Monitor example:
+echo    xpu monitor --launch python my_script.py --interval 5
+echo    xpu monitor --pid 1234 --log output.log --keyword ERROR
+echo.
+echo  Direct monitor CLI:
+echo    python -m src.agent_core --launch python script.py
+echo    python -m src.agent_core --pid 1234
+echo    python -m src.agent_core --name train.py
+echo.
+goto :eof
+
+
+REM ================================================================
+REM  TDR + SYCL setup (shared by server and monitor modes)
+REM ================================================================
+:setup_tdr_and_sycl
+
+REM ── Session-scoped TDR management ────────────────────────
 if exist "%TDR_SET%"  del "%TDR_SET%"
 if exist "%TDR_DONE%" del "%TDR_DONE%"
 if exist "%TDR_HEARTBEAT%" del "%TDR_HEARTBEAT%"
 
 REM ── Check if fix_tdr.bat was already run (TdrDelay >= 60 in registry) ──
-REM    If so, skip the UAC prompt entirely — the persistent setting is enough.
 set TDR_ALREADY_SET=
 for /f "tokens=*" %%v in ('powershell -NoProfile -Command ^
     "try { $v=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name TdrDelay -EA Stop).TdrDelay; if ($v -ge 60) { 'yes' } else { 'no' } } catch { 'no' }"') do (
@@ -101,13 +127,13 @@ for /f "tokens=*" %%v in ('powershell -NoProfile -Command ^
 )
 
 if /i "%TDR_ALREADY_SET%"=="yes" (
-    echo  GPU timeout: 60 s ^(persistent — set by fix_tdr.bat^).
+    echo  GPU timeout: 60 s - persistent, set by fix_tdr.bat.
     goto :after_tdr
 )
 
 echo.
 echo  NOTE: For a permanent fix that avoids this UAC prompt, run once:
-echo    scripts\fix_tdr.bat  (as Administrator^)  then reboot.
+echo    scripts\fix_tdr.bat  (as Administrator)  then reboot.
 echo.
 echo  Requesting administrator rights to manage GPU timeout for this session.
 echo  TdrDelay will be raised from 2 s to 60 s while xpu runs, then
@@ -130,122 +156,87 @@ if %TDR_WAIT% gtr 15 (
 timeout /t 2 /nobreak >nul
 goto :tdr_wait
 :tdr_ready
-echo  GPU timeout: 60 s ^(session scope — run fix_tdr.bat for a permanent fix^).
+echo  GPU timeout: 60 s (session scope - run fix_tdr.bat for a permanent fix).
 :after_tdr
 
-REM ── 3b. Start background heartbeat (touches .tdr_heartbeat every 10 s) ──
+REM ── Start background heartbeat ──
 start /b powershell -NoProfile -WindowStyle Hidden -Command ^
     "while ($true) { $null = New-Item '%TDR_HEARTBEAT%' -Force; Start-Sleep 10 }"
 
-REM ── 4. SYCL / Level Zero environment ────────────────────────
+REM ── SYCL / Level Zero environment ────────────────────────
 set ONEAPI_DEVICE_SELECTOR=level_zero:0
 set ZES_ENABLE_SYSMAN=1
 set UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1
 set SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1
 set SYCL_CACHE_PERSISTENT=1
 
-REM ── 5. Reasoning flag (thinking mode off by default) ─────────
+REM ── Reasoning flag (thinking mode off by default) ─────────
 set REASONING=--reasoning-format none --reasoning-budget 0
 if defined THINK_FLAG set REASONING=
 
-REM ── 6. Server-only mode: occupy the current window ───────────
-if /i "%MODE%"=="server" (
-    echo  Starting XPU_Agents server ^(press Ctrl+C to stop^)...
-    echo  Model : %MODEL%
-    echo  Context: 8192 tokens    Flash-attention: ON
-    if defined THINK_FLAG (echo  Thinking: ON) else (echo  Thinking: OFF)
-    echo.
-    "%LLAMA_BIN%\llama-server.exe" ^
-      -m "%MODEL%" -ngl 99 -c 8192 -np 1 ^
-      --flash-attn on --no-warmup ^
-      --no-cache-prompt --cache-reuse 0 ^
-      -ctk q8_0 -ctv q8_0 ^
-      --mmap -sm none -mg 0 ^
-      --host 0.0.0.0 --port 8080 ^
-      --jinja %REASONING% --timeout 120
-    goto :restore_tdr
-)
+goto :eof
 
-REM ── 7. TUI / web: start server in background (with log) ─────
-REM  Kill any stale server from a previous session so port 8080 and the
-REM  log file are free before we write headers and start a fresh process.
+
+REM ================================================================
+REM  MONITOR MODE: start server in background, then run monitor
+REM ================================================================
+:mode_monitor
+call :setup_tdr_and_sycl
+
+echo  Starting XPU_Agents monitor (server + dashboard)...
+echo  Model : %MODEL%
+
+REM Kill any stale server
 taskkill /F /IM llama-server.exe >nul 2>&1
-REM  Kill any WSL/Linux llama-server, but only if Ubuntu is already running
-REM  (avoids a 15-30s cold WSL startup freeze).
-for /f "tokens=*" %%s in ('wsl --list --running 2^>nul') do (
-    echo %%s | find /I "Ubuntu" >nul 2>&1 && (
-        wsl -d Ubuntu -- bash -c "pkill -f llama-server 2>/dev/null" >nul 2>&1
-    )
-)
 timeout /t 1 /nobreak >nul
 
-echo  Starting XPU_Agents server in background...
-echo  Server log: %SERVER_LOG%
-echo.
 echo. >> "%SERVER_LOG%"
-echo ====== XPU_Agents server start %DATE% %TIME% ====== >> "%SERVER_LOG%"
-echo  Model   : %MODEL% >> "%SERVER_LOG%"
-echo  Context : 8192 tokens >> "%SERVER_LOG%"
-if defined THINK_FLAG (echo  Thinking: ON >> "%SERVER_LOG%") else (echo  Thinking: OFF >> "%SERVER_LOG%")
-echo. >> "%SERVER_LOG%"
+echo ====== XPU_Agents server start %DATE% %TIME% [monitor mode] ====== >> "%SERVER_LOG%"
+start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 65536 -np 1 --flash-attn on --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
 
-start /B "" "%COMSPEC%" /C ""%LLAMA_BIN%\llama-server.exe" -m "%MODEL%" -ngl 99 -c 8192 -np 1 --flash-attn on --no-warmup --no-cache-prompt --cache-reuse 0 -ctk q8_0 -ctv q8_0 --mmap -sm none -mg 0 --host 0.0.0.0 --port 8080 --jinja %REASONING% --timeout 120 >> "%SERVER_LOG%" 2>&1"
-
-REM ── 8. Poll /health until server is ready ────────────────────
 echo  Waiting for server to be ready...
-set /a WAIT_COUNT=0
-:wait_loop
-set /a WAIT_COUNT+=1
-if %WAIT_COUNT% gtr 60 (
-    echo.
-    echo  ERROR: Server did not become ready within 2 minutes.
-    echo  Last server output:
-    echo  ---------------------------------------------------------
-    powershell -NoProfile -Command "if (Test-Path '%SERVER_LOG%') { Get-Content '%SERVER_LOG%' -Tail 30 } else { Write-Host '  (no log file found)' }"
-    echo  ---------------------------------------------------------
-    echo  Full log: %SERVER_LOG%
-    echo.
-    echo  Launching client anyway ^(it will report an error if server is unreachable^).
-    goto :launch_client
-)
-REM Check every 10s whether the server process already exited (crash / bad args)
-set /a "PROC_CHECK=WAIT_COUNT %% 5"
-if !PROC_CHECK!==0 (
-    tasklist /FI "IMAGENAME eq llama-server.exe" 2>nul | find /I "llama-server.exe" >nul 2>&1
-    if errorlevel 1 (
-        echo.
-        echo  ERROR: llama-server.exe has already exited. Check the log:
-        echo  ---------------------------------------------------------
-        powershell -NoProfile -Command "if (Test-Path '%SERVER_LOG%') { Get-Content '%SERVER_LOG%' -Tail 30 } else { Write-Host '  (no log file found)' }"
-        echo  ---------------------------------------------------------
-        echo  Full log: %SERVER_LOG%
-        goto :restore_tdr
-    )
-)
-REM Show log tail every 20s (every 10 polls at 2s interval)
-set /a "SHOW_LOG=WAIT_COUNT %% 10"
-if !SHOW_LOG!==0 (
-    set /a ELAPSED_S=WAIT_COUNT*2
-    echo  [!ELAPSED_S!s] Recent server output:
-    powershell -NoProfile -Command "if (Test-Path '%SERVER_LOG%') { Get-Content '%SERVER_LOG%' -Tail 5 } else { Write-Host '  (no output yet)' }"
-    echo.
+set /a MON_WAIT=0
+:mon_wait_loop
+set /a MON_WAIT+=1
+if %MON_WAIT% gtr 60 (
+    echo  Warning: server did not respond within 2 minutes. Continuing anyway.
+    goto :mon_ready
 )
 curl -sf --max-time 1 http://127.0.0.1:8080/health >nul 2>&1
-if errorlevel 1 ( timeout /t 2 /nobreak >nul & goto :wait_loop )
+if errorlevel 1 ( timeout /t 2 /nobreak >nul & goto :mon_wait_loop )
 echo  Server ready.
+:mon_ready
 
-REM ── 9. Launch TUI or web UI (blocks until user exits) ────────
-:launch_client
-cd /d %PROJECT%
-if /i "%MODE%"=="tui" (
-    uv run --project %PROJECT% python -m src.agent_core --tui !PY_ARGS!
-)
-if /i "%MODE%"=="web" (
-    echo  Opening: http://localhost:7860
-    uv run --project %PROJECT% python -m src.agent_core --web !PY_ARGS!
-)
+uv run --project %PROJECT% python -m src.agent_core monitor !PY_ARGS!
+taskkill /F /IM llama-server.exe >nul 2>&1
+goto :restore_tdr
 
-REM ── 10. Restore TDR (all exit paths land here) ───────────────
+
+REM ================================================================
+REM  SERVER-ONLY MODE: occupy the current window
+REM ================================================================
+:mode_server
+call :setup_tdr_and_sycl
+
+echo  Starting XPU_Agents server (press Ctrl+C to stop)...
+echo  Model : %MODEL%
+echo  Context: 65536 tokens    Flash-attention: ON
+if defined THINK_FLAG (echo  Thinking: ON) else (echo  Thinking: OFF)
+echo.
+"%LLAMA_BIN%\llama-server.exe" ^
+    -m "%MODEL%" -ngl 99 -c 65536 -np 1 ^
+  --flash-attn on --no-warmup ^
+  --no-cache-prompt --cache-reuse 0 ^
+  -ctk q8_0 -ctv q8_0 ^
+  --mmap -sm none -mg 0 ^
+  --host 0.0.0.0 --port 8080 ^
+  --jinja %REASONING% --timeout 120
+goto :restore_tdr
+
+
+REM ================================================================
+REM  TDR RESTORE (all exit paths land here)
+REM ================================================================
 :restore_tdr
 echo done > "%TDR_DONE%"
 if exist "%TDR_HEARTBEAT%" del "%TDR_HEARTBEAT%"
