@@ -548,6 +548,8 @@ def main():
         backend_health_state = {"down_logged": False}
         audit_writer = AuditWriter()
         event_coalescer = EventCoalescer(window_s=30.0)
+        # Accumulates mid-run events until process exit so one report covers the whole run.
+        _pending_events: list = []
 
         def on_events(events, state, log_summary, storage):
             """Callback: when notable events fire, log + coalesce + audit + LLM/fallback."""
@@ -567,6 +569,30 @@ def main():
             if not filtered_events:
                 _logger.debug("All events coalesced (debounced) — skipping cycle.")
                 return
+
+            # ── Consolidate mid-run events into the final exit report ─────
+            # Non-exit events below CRITICAL are buffered here.  The buffer
+            # is flushed (prepended) the moment the process exits or a true
+            # mid-run CRITICAL fires, so the LLM/fallback sees the full
+            # picture in one call and sends exactly one notification.
+            from src.event_detector import EventType as _EventType
+            _exit_types = {_EventType.PROCESS_EXITED, _EventType.PROCESS_CRASHED}
+            has_exit = any(e.event_type in _exit_types for e in filtered_events)
+            cycle_max_sev = max(e.severity for e in filtered_events)
+
+            if not has_exit and cycle_max_sev < Severity.CRITICAL:
+                _pending_events.extend(filtered_events)
+                _logger.info(
+                    "Buffering %d mid-run event(s) — will include in final exit report.",
+                    len(filtered_events),
+                )
+                return
+
+            # Flush buffer: prepend accumulated events so the LLM sees them
+            if _pending_events:
+                filtered_events = list(_pending_events) + list(filtered_events)
+                _pending_events.clear()
+                max_severity = max(e.severity for e in filtered_events)
 
             # ── Begin audit record ────────────────────────────────────────
             audit_rec = audit_writer.begin_cycle(filtered_events, state, log_summary, storage)
