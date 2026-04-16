@@ -654,7 +654,8 @@ def main():
 
                         # Send notification via ntfy
                         primary = filtered_events[0]
-                        ntfy_title = f"{max_severity.name}: {primary.event_type.value}"
+                        script_name = _sanitize_process_name(state.command or "process")
+                        ntfy_title = f"{script_name} | {max_severity.name}: {primary.event_type.value}"
                         ntfy_msg = notification_line or primary.message
                         notif_res, ntfy_status = _send_ntfy_fallback(
                             server=args.ntfy_server,
@@ -679,9 +680,9 @@ def main():
             # Deterministic fallback when LLM path is unavailable.
             audit_rec.used_fallback = True
             primary = filtered_events[0]
-            title = f"{max_severity.name}: {primary.event_type.value}"
+            script_name = _sanitize_process_name(state.command or "process")
+            title = f"{script_name} | {max_severity.name}: {primary.event_type.value}"
             msg_parts = [
-                f"{state.command or 'process'} (PID {state.pid})",
                 primary.message,
                 f"elapsed={state.elapsed_s:.0f}s",
             ]

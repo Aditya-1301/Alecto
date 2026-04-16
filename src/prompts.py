@@ -64,9 +64,9 @@ Prevention sections. Do not pad with "no actions required" filler.
 The NOTIFICATION section must be:
 - A single line, maximum 250 characters
 - Human-readable: what happened and the single most important takeaway
-- Do NOT include the process name or severity prefix (those are in the notification title)
+- The notification title already contains the script name and severity — do NOT repeat them
 - For failures: state the failure mode and the most actionable next step
-- For successes: confirm what completed and any notable metric
+- For successes: confirm what completed and any notable metric (e.g. runtime, peak RSS)
 
 STRICT RULES:
 - Never reference data format names: do not write "(from JSON)", "from the observation",
