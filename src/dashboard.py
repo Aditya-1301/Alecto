@@ -59,12 +59,13 @@ class DashboardState:
     backend_ok: bool = True
     restarts: int = 0
 
-    # Process output (launch mode)
+    # Process output (launch mode) — buffered, rendered in panel
     output_lines: list[str] = field(default_factory=list)
+    output_line_count: int = 0
 
     # Caps
     MAX_EVENTS: int = 15
-    MAX_OUTPUT: int = 10
+    MAX_OUTPUT: int = 200
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +102,9 @@ class MonitorDashboard:
             self._render(),
             console=self.console,
             refresh_per_second=2,
-            # Use alternate screen mode for an htop-like full-screen TUI.
-            screen=True,
+            # screen=False lets stdout/stderr lines printed above the live area
+            # stay in the terminal scroll buffer — the user can scroll back freely.
+            screen=False,
         ) as self._live:
             self.monitor.run()
             # Final update after the process exits / monitor stops
@@ -122,11 +124,15 @@ class MonitorDashboard:
             self.ds.state = state
             self.ds.log_summary = log_summary
             self.ds.storage = storage
-            # Accumulate process stdout/stderr
+            # Buffer stdout/stderr into output_lines — rendered in the output
+            # panel below the status panels.  Never call console.print() here:
+            # doing so inside a Rich Live context triggers a stop/restart cycle
+            # per line, causing the panels to be re-rendered and fragmented.
             for delta in (state.stdout_delta, state.stderr_delta):
                 if delta:
                     for line in delta.splitlines():
                         self.ds.output_lines.append(line)
+                        self.ds.output_line_count += 1
                     self.ds.output_lines = self.ds.output_lines[-self.ds.MAX_OUTPUT:]
             if self._live:
                 self._live.update(self._render())
@@ -159,9 +165,9 @@ class MonitorDashboard:
         return Group(
             self._header_panel(),
             self._metrics_panel(),
-            self._output_panel(),
             self._events_panel(),
             self._agent_panel(),
+            self._output_panel(),
         )
 
     def _header_panel(self) -> Panel:
@@ -222,12 +228,17 @@ class MonitorDashboard:
     def _output_panel(self) -> Panel:
         if not self.ds.output_lines:
             return Panel(
-                "  (no output captured -- only available in --launch mode)",
-                title="Process Output",
+                "  (no output captured — only available in --launch mode)",
+                title=f"Process Output",
                 border_style="dim",
             )
-        content = "\n".join(f"  {line}" for line in self.ds.output_lines[-8:])
-        return Panel(content, title="Process Output", border_style="dim")
+        # Show last 30 lines in the panel.  The full history (up to MAX_OUTPUT)
+        # is printed to the terminal after the session ends (see _print_summary).
+        lines = self.ds.output_lines[-30:]
+        content = "\n".join(f"  {line}" for line in lines)
+        total = self.ds.output_line_count
+        title = f"Process Output  ({total} lines total, showing last {len(lines)})"
+        return Panel(content, title=title, border_style="dim")
 
     def _events_panel(self) -> Panel:
         if not self.ds.events:
@@ -296,3 +307,8 @@ class MonitorDashboard:
             f"Agent calls: {self.ds.agent_calls}  |  "
             f"Reports: {self.ds.reports_written}"
         )
+        # Print all captured output so the user can scroll back through it.
+        if self.ds.output_lines:
+            self.console.print(f"\n[bold dim]── Process output ({self.ds.output_line_count} lines) ──[/]")
+            for line in self.ds.output_lines:
+                self.console.print(f"  {line}", highlight=False, markup=False)

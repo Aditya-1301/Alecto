@@ -231,11 +231,12 @@ class TestParseLlmOutput:
         assert report is not None
         assert notif is None
 
-    def test_notification_truncated_to_150(self):
-        long_brief = "x" * 200
+    def test_notification_truncated_to_300(self):
+        long_brief = "word " * 100  # 500 chars
         text = f"===REPORT===\nReport\n===NOTIFICATION===\n{long_brief}\n===END==="
         _, notif = agent_core._parse_llm_output(text)
-        assert len(notif) <= 150
+        assert len(notif) <= 300
+        assert notif.endswith("...")  # word-boundary truncation appends ellipsis
 
 
 class TestExtractExecutiveSummary:

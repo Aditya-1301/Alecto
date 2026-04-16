@@ -286,6 +286,15 @@ class ProcessMonitor:
                 state.exit_code = retcode
                 if retcode < 0:
                     state.killed_by_signal = -retcode
+                # Drain any remaining stdout/stderr before returning.
+                # The background reader threads may still be processing the
+                # final lines, so join briefly to let them finish.
+                if self._stdout_reader:
+                    self._stdout_reader._thread.join(timeout=2.0)
+                    state.stdout_delta = "".join(self._stdout_reader.get_delta())
+                if self._stderr_reader:
+                    self._stderr_reader._thread.join(timeout=2.0)
+                    state.stderr_delta = "".join(self._stderr_reader.get_delta())
                 return state
 
         # psutil-based probing

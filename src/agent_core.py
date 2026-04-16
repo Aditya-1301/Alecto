@@ -113,7 +113,7 @@ def _write_report_fallback(
         "|-------|-------|\n"
         f"| Process | `{process_name}` |\n"
         f"| Status | **{status_upper}** |\n"
-        f"| Timestamp | {now.isoformat()} |\n\n"
+        f"| Timestamp | {now.strftime('%Y-%m-%d %H:%M:%S GMT')} |\n\n"
         f"{body}\n"
     )
     filepath.write_text(content, encoding="utf-8")
@@ -245,7 +245,11 @@ def _parse_llm_output(text: str) -> tuple[str | None, str | None]:
         if notif_m:
             raw = notif_m.group(1).strip()
             if raw:
-                notification_brief = raw.split("\n")[0].strip()[:150]
+                line = raw.split("\n")[0].strip()
+                if len(line) > 300:
+                    # truncate at word boundary
+                    line = line[:297].rsplit(" ", 1)[0] + "..."
+                notification_brief = line
         return report_body, notification_brief
 
     # No NOTIFICATION section — try report-only
@@ -258,7 +262,7 @@ def _parse_llm_output(text: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _extract_executive_summary(report_body: str, max_chars: int = 150) -> str | None:
+def _extract_executive_summary(report_body: str, max_chars: int = 300) -> str | None:
     """Extract first sentence of Executive Summary for notification fallback."""
     import re
 
