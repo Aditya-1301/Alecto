@@ -10,8 +10,10 @@ dependencies = [
     "rich>=13.0",
 ]
 
+[project.scripts]
+xpu-monitor = "src.agent_core:main"
+
 [project.optional-dependencies]
-gemini = ["google-genai>=1.0"]
 dev = [
     "pytest>=8.0",
     "pytest-timeout>=2.3",
@@ -20,6 +22,6 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: requires live llama.cpp backend (and optional Gemini key) (skipped by default)",
+    "integration: requires live llama.cpp backend (skipped by default)",
 ]
 addopts = "-v --tb=short"

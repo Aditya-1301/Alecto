@@ -1,26 +1,20 @@
-"""XPU_Agents — Main agent orchestration.
+"""XPU_Agents monitor entrypoint.
 
 Usage:
-    python -m src.agent_core "What is the weather in Berlin?"
-    python -m src.agent_core --interactive
-    python -m src.agent_core --web          (launch Gradio web UI)
     python -m src.agent_core monitor --launch python train.py
+    python -m src.agent_core --pid 1234 --log output.log
 """
 from __future__ import annotations
 
 import argparse
 import sys
 
-# Load .env early so GOOGLE_API_KEY and any other secrets are available
-# before model/tool constructors read os.environ.
 try:
     from dotenv import load_dotenv
+
     load_dotenv()
 except ImportError:
-    pass  # python-dotenv not installed; fall back to plain env vars
-
-# NOTE: All smolagents / model / tool imports are deferred to inside functions.
-# This allows `monitor` mode to start without smolagents in sys.path.
+    pass
 
 
 def _sanitize_process_name(command: str) -> str:
@@ -54,9 +48,10 @@ def _send_ntfy_fallback(
     priority: int,
     tags: str,
 ) -> tuple[str, int | None]:
-    """Send a direct ntfy notification when LLM tool-calling is unavailable.
+    """Send a direct ntfy notification.
 
-    Returns (result_message, http_status_code_or_None).
+    Returns (result_message, http_status_code_or_None). Notification failure is
+    intentionally nonfatal for the monitor.
     """
     import requests
 
@@ -90,7 +85,7 @@ def _write_report_fallback(
     title: str,
     body: str,
 ) -> str:
-    """Write a deterministic markdown report when LLM tool-calling is unavailable."""
+    """Write a markdown report."""
     from datetime import datetime, timezone
     from pathlib import Path
 
@@ -118,115 +113,109 @@ def _write_report_fallback(
     return f"Fallback report written: {filepath}"
 
 
-def build_agent(
-    model_size: str | None = None,
-    backend: str | None = None,
-    profile: str = "default",
-    enable_web_search: bool = True,
-    enable_sandbox: bool = True,
-    verbosity_level: int = 0,
-    extra_step_callbacks: list | None = None,
-    logger=None,
-):
-    """Construct the primary tool-calling agent."""
-    from smolagents import ToolCallingAgent
-    from src.models import get_model
-    from src.prompts import TOOL_CALL_SYSTEM_PROMPT
-    from src.guardrails import check_answer_not_empty, LoopDetector, StepCollector
-    from src.tools.web_search import WebSearchTool
-    from src.tools.shell_command import ShellCommandTool
-    from src.tools.file_read import FileReadTool
-    from src.tools.sandbox import SandboxWriteTool, SandboxDeleteTool, SandboxExecuteTool
+def _new_run_id(process_name: str) -> str:
+    """Create a readable run directory ID."""
+    from datetime import datetime, timezone
 
-    model_kwargs = {}
-    if backend is not None:
-        model_kwargs["backend"] = backend
-    model = get_model(model_size=model_size or "qwen", **model_kwargs)
-
-    tools = []
-
-    _VALID_PROFILES = {"default", "sysadmin", "developer", "researcher"}
-    if profile not in _VALID_PROFILES:
-        import warnings
-        warnings.warn(
-            f"Unknown profile '{profile}'. Valid options: {sorted(_VALID_PROFILES)}. "
-            "Falling back to 'default'.",
-            UserWarning,
-            stacklevel=2,
-        )
-        profile = "default"
-
-    if profile == "sysadmin":
-        tools.append(ShellCommandTool())
-        tools.append(FileReadTool())
-    elif profile == "developer":
-        tools.append(ShellCommandTool())
-        tools.append(FileReadTool())
-        tools.extend([SandboxWriteTool(), SandboxDeleteTool(), SandboxExecuteTool()])
-    elif profile == "researcher":
-        tools.append(WebSearchTool())
-        tools.append(FileReadTool())
-        tools.extend([SandboxWriteTool(), SandboxDeleteTool()])
-    else:  # default
-        if enable_web_search:
-            tools.append(WebSearchTool())
-        tools.append(ShellCommandTool())
-        tools.append(FileReadTool())
-        if enable_sandbox:
-            tools.extend([SandboxWriteTool(), SandboxDeleteTool(), SandboxExecuteTool()])
-
-    loop_detector = LoopDetector(max_identical=2, max_no_action=2, max_per_tool=2)
-    step_collector = StepCollector()
-    step_callbacks = [loop_detector, step_collector]
-    if extra_step_callbacks:
-        step_callbacks.extend(extra_step_callbacks)
-
-    agent = ToolCallingAgent(
-        tools=tools,
-        model=model,
-        instructions=TOOL_CALL_SYSTEM_PROMPT,
-        max_steps=6,
-        planning_interval=None,
-        final_answer_checks=[check_answer_not_empty],
-        step_callbacks=step_callbacks,
-        verbosity_level=verbosity_level,
-        logger=logger,
-    )
-    agent._step_collector = step_collector
-    return agent
+    now = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return f"{_sanitize_process_name(process_name)}_{now}"
 
 
-# ── Monitor model builder ─────────────────────────────────────────────────────
+def _write_rca_report(*, reports_dir: str, run_id: str, markdown: str) -> str:
+    """Write the evidence-backed RCA report for a monitor run."""
+    from pathlib import Path
+
+    run_dir = Path(reports_dir) / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "rca_report.md"
+    path.write_text(markdown, encoding="utf-8")
+    return f"RCA report written: {path}"
+
+
+def _state_payload(state) -> dict:
+    return {
+        "command": state.command,
+        "pid": state.pid,
+        "elapsed_s": state.elapsed_s,
+        "cpu_pct": state.cpu_pct,
+        "rss_bytes": state.rss_bytes,
+        "peak_rss_bytes": state.peak_rss_bytes,
+        "process_exited": state.process_exited,
+        "exit_code": state.exit_code,
+        "killed_by_signal": state.killed_by_signal,
+        "child_pids": state.child_pids,
+        "child_names": state.child_names,
+        "network_connections": [str(conn) for conn in state.network_connections],
+    }
+
+
+def _log_payload(log_summary) -> dict:
+    return {
+        "total_lines": log_summary.total_lines,
+        "error_count": log_summary.error_count,
+        "warning_count": log_summary.warning_count,
+        "test_passes": log_summary.test_passes,
+        "test_failures": log_summary.test_failures,
+        "test_skipped": getattr(log_summary, "test_skipped", 0),
+        "error_lines": log_summary.error_lines[:20],
+        "warning_lines": log_summary.warning_lines[:20],
+        "tracebacks": log_summary.tracebacks[:5],
+        "keyword_hits": log_summary.keyword_hits[:20],
+        "metrics": log_summary.metrics,
+        "exit_code": log_summary.exit_code,
+    }
+
+
+def _storage_payload(storage) -> dict | None:
+    if storage is None:
+        return None
+    return {
+        "path": storage.path,
+        "usage_pct": storage.usage_pct,
+        "free_bytes": storage.free_bytes,
+        "write_rate_bytes_s": storage.write_rate_bytes_s,
+        "time_to_full_s": storage.time_to_full_s,
+    }
+
+
+def _events_payload(events) -> list[dict]:
+    return [
+        {
+            "event_type": e.event_type.value if hasattr(e.event_type, "value") else str(e.event_type),
+            "severity": e.severity.name if hasattr(e.severity, "name") else str(e.severity),
+            "message": e.message,
+            "details": getattr(e, "details", {}),
+        }
+        for e in events
+    ]
+
 
 def _build_monitor_model(backend: str | None = None):
-    """Create a lightweight model handle for monitor text generation.
-
-    Returns a LlamaCppHandle or GeminiModel instance, or None on failure.
-    No agent framework, no tool-calling — just direct text generation.
-    """
+    """Create a lightweight model handle for monitor text generation."""
+    backend_norm = (backend or "").lower()
+    if backend_norm in {"none", "deterministic", "off"}:
+        return None
     try:
         from src.models import get_model
+
         return get_model(backend=backend or "llamacpp")
     except Exception as exc:
         import logging
+
         logging.getLogger(__name__).warning(
-            "Could not initialise LLM model (%s) — monitor will use deterministic fallback.", exc
+            "Could not initialise LLM model (%s) - monitor will use deterministic fallback.",
+            exc,
         )
         return None
 
 
+def build_monitor_model(backend: str | None = None):
+    """Public wrapper for monitor model construction."""
+    return _build_monitor_model(backend=backend)
+
+
 def _parse_llm_response(raw: str) -> tuple[str | None, str | None]:
-    """Extract report body and notification from delimited LLM output.
-
-    Expected format:
-        ===REPORT===
-        <markdown report>
-        ===NOTIFICATION===
-        <one-line notification>
-        ===END===
-
-    Returns (report_body, notification_line).  Either may be None on parse failure.
-    """
+    """Extract report body and notification from delimited LLM output."""
     report_body = None
     notification = None
 
@@ -240,7 +229,6 @@ def _parse_llm_response(raw: str) -> tuple[str | None, str | None]:
             else:
                 notification = after_notif.strip()
         else:
-            # No notification delimiter — treat everything as report
             if "===END===" in after_report:
                 report_body = after_report.split("===END===", 1)[0].strip()
             else:
@@ -249,33 +237,8 @@ def _parse_llm_response(raw: str) -> tuple[str | None, str | None]:
     return report_body, notification
 
 
-def _has_gemini_key() -> bool:
-    """Check whether a Gemini API key is available in the environment."""
-    import os
-    return bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
-
-
-# Public alias so callers don't need the underscore-prefixed name.
-def build_monitor_model(backend: str | None = None):
-    """Create a lightweight model handle for monitor text generation (public API)."""
-    return _build_monitor_model(backend=backend)
-
-
-def _generate_report_text(model, observation: str) -> str:
-    """Call the LLM to generate a report from an observation string.
-
-    Returns the raw LLM output.  Does **not** catch exceptions — callers should
-    handle failures themselves.
-    """
-    from src.prompts import MONITOR_SYSTEM_PROMPT
-    return model.generate_text(
-        system_prompt=MONITOR_SYSTEM_PROMPT,
-        user_message=observation,
-    )
-
-
 def _parse_llm_output(raw: str) -> tuple[str | None, str | None]:
-    """Parse LLM output like ``_parse_llm_response`` but truncate notification to 300 chars."""
+    """Parse LLM output and truncate notification text to 300 chars."""
     report, notif = _parse_llm_response(raw)
     if notif and len(notif) > 300:
         truncated = notif[:297]
@@ -289,6 +252,7 @@ def _parse_llm_output(raw: str) -> tuple[str | None, str | None]:
 def _extract_executive_summary(report: str) -> str | None:
     """Return the first sentence of the Executive Summary section, or None."""
     import re
+
     match = re.search(r"##\s*Executive Summary\s*\n(.+)", report)
     if not match:
         return None
@@ -299,12 +263,94 @@ def _extract_executive_summary(report: str) -> str | None:
     return text
 
 
-def _build_monitor_observation(state, filtered_events, log_summary, storage) -> str:
-    """Build a structured observation string for LLM analysis.
+def _generate_report_text(model, observation: str) -> str:
+    """Call the LLM to generate a report from an observation string."""
+    from src.prompts import MONITOR_SYSTEM_PROMPT
 
-    Output contains a ``MONITOR_CONTEXT_JSON:`` block followed by error lines
-    and a ``RAW_LOG_VIEW:`` section.
-    """
+    return model.generate_text(
+        system_prompt=MONITOR_SYSTEM_PROMPT,
+        user_message=observation,
+    )
+
+
+def _generate_rca_report_text(model, observation: str) -> str:
+    """Call the LLM to generate an evidence-backed RCA report."""
+    from src.prompts import RCA_SYSTEM_PROMPT
+
+    return model.generate_text(
+        system_prompt=RCA_SYSTEM_PROMPT,
+        user_message=observation,
+    )
+
+
+def _build_rca_observation(
+    *,
+    evidence_records,
+    events: list[dict],
+    state: dict,
+    log_summary: dict,
+    storage: dict | None,
+    runbooks,
+    prior_incidents,
+) -> str:
+    """Build compact JSON evidence context for RCA generation."""
+    import json
+
+    context = {
+        "state": state,
+        "events": events,
+        "log_summary": log_summary,
+        "storage": storage,
+        "evidence": [
+            {
+                "id": record.id,
+                "type": record.evidence_type,
+                "summary": record.summary,
+                "severity": record.severity,
+                "payload": record.payload,
+            }
+            for record in evidence_records
+        ],
+        "matched_runbooks": [
+            {
+                "name": runbook.name,
+                "path": runbook.path,
+                "body": runbook.body[:2000],
+            }
+            for runbook in runbooks
+        ],
+        "similar_prior_incidents": [
+            {
+                "run_id": incident.run_id,
+                "root_cause_label": incident.root_cause_label,
+                "summary": incident.summary,
+                "report_path": incident.report_path,
+            }
+            for incident in prior_incidents
+        ],
+    }
+    return "RCA_EVIDENCE_JSON:\n" + json.dumps(context, indent=2, default=str)
+
+
+def _llm_rca_report_is_valid(report: str | None, evidence_ids: list[str]) -> bool:
+    """Check that an LLM RCA is parseable and grounded in known evidence IDs."""
+    if not report:
+        return False
+    required = [
+        "## Summary",
+        "## Likely Root Cause",
+        "## Supporting Evidence",
+        "## Rejected Alternatives",
+        "## Next Actions",
+        "## Raw Evidence References",
+    ]
+    if not all(section in report for section in required):
+        return False
+    return any(evidence_id in report for evidence_id in evidence_ids)
+
+
+def _build_monitor_observation(state, filtered_events, log_summary, storage) -> str:
+    """Build a structured observation string for LLM analysis."""
     import json
 
     context: dict = {
@@ -350,32 +396,46 @@ def _build_monitor_observation(state, filtered_events, log_summary, storage) -> 
             "write_rate_bytes_s": storage.write_rate_bytes_s,
         }
 
-    parts: list[str] = ["MONITOR_CONTEXT_JSON:"]
-    parts.append(json.dumps(context, indent=2))
-
+    parts: list[str] = ["MONITOR_CONTEXT_JSON:", json.dumps(context, indent=2)]
     if log_summary.error_lines:
         parts.append("")
-        for line in log_summary.error_lines:
-            parts.append(line)
-
-    parts.append("")
-    parts.append("RAW_LOG_VIEW:")
-    parts.append(log_summary.for_llm())
-
+        parts.extend(log_summary.error_lines)
+    parts.extend(["", "RAW_LOG_VIEW:", log_summary.for_llm()])
     return "\n".join(parts)
 
 
 def _parse_args(argv: list[str] | None = None):
-    """Parse monitor CLI arguments (flat parser, optional ``monitor`` prefix).
+    """Parse monitor CLI arguments, accepting an optional legacy monitor prefix."""
+    raw_args = list(argv if argv is not None else sys.argv[1:])
+    if raw_args and raw_args[0] == "monitor":
+        raw_args = raw_args[1:]
 
-    This is the preferred entry-point for programmatic use.  ``main()`` still
-    uses the full subparser tree for backward-compat with chat modes.
-    """
+    if raw_args and raw_args[0] == "bench":
+        parser = argparse.ArgumentParser(description="Benchmark a running llama.cpp-compatible server")
+        parser.add_argument("bench")
+        parser.add_argument("--base-url", default="http://127.0.0.1:8080")
+        parser.add_argument("--profile", required=True)
+        parser.add_argument("--prompt-set", default="rca")
+        parser.add_argument("--runs", type=int, default=3)
+        parser.add_argument("--output", default=None)
+        args = parser.parse_args(["bench"] + raw_args[1:])
+        args.mode = "bench"
+        return args
+
+    launch_remainder: list[str] | None = None
+    if raw_args and raw_args[0] == "run":
+        launch_remainder = raw_args[1:]
+        raw_args = ["--launch", "__CMD__"]
+    elif "--" in raw_args:
+        idx = raw_args.index("--")
+        launch_remainder = raw_args[idx + 1:]
+        raw_args = raw_args[:idx] + ["--launch", "__CMD__"]
+
     parser = argparse.ArgumentParser(description="XPU_Agents monitor")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--launch", nargs="+")
-    group.add_argument("--pid", type=int)
-    group.add_argument("--name", type=str)
+    group.add_argument("--launch", nargs="+", help="Command to launch and monitor")
+    group.add_argument("--pid", type=int, help="PID of an existing process to attach to")
+    group.add_argument("--name", type=str, help="Process name substring to attach to")
 
     parser.add_argument("--interval", type=float, default=10.0)
     parser.add_argument("--log", action="append", default=[])
@@ -389,472 +449,355 @@ def _parse_args(argv: list[str] | None = None):
     parser.add_argument("--ntfy-topic", default="xpu-monitor")
     parser.add_argument("--ntfy-server", default="https://ntfy.sh")
     parser.add_argument("--reports-dir", default="reports")
-    parser.add_argument("--model", "-m", default=None)
-    parser.add_argument("--backend", "-b", default=None)
+    parser.add_argument("--model", "-m", default=None, help="Display label for the local model")
+    parser.add_argument(
+        "--backend",
+        "-b",
+        default=None,
+        choices=("llamacpp", "none", "deterministic", "off"),
+        help="Inference backend. Use 'none' for deterministic-only mode.",
+    )
     parser.add_argument("--no-dashboard", action="store_true")
+    parser.add_argument("--run-id", default=None, help="Override report/evidence run ID")
+    parser.add_argument("--runbooks-dir", default="runbooks")
+    parser.add_argument("--incident-db", default="data/incidents.db")
 
-    raw_args = argv if argv is not None else sys.argv[1:]
-    # Strip legacy "monitor" prefix
-    if raw_args and raw_args[0] == "monitor":
-        raw_args = list(raw_args[1:])
-
-    return parser.parse_args(raw_args)
-
-
-# ── Dynamic difficulty classification ────────────────────────────────────────
-
-_DIFFICULTY_CLASSIFY_PROMPT = """\
-Classify the difficulty of the following task into exactly one category.
-
-easy     — answerable from training knowledge or a single quick lookup.
-           Examples: "What year did WWII end?", "Largest bird ever?",
-                     "Define recursion", "What is the capital of France?"
-moderate — requires 1–2 tool calls or comparing / summarising information.
-           Examples: "Compare Python vs Java", "Today's news on topic X",
-                     "What files are in folder Y?"
-difficult — requires 3+ tool calls, file analysis, multi-step code generation,
-            or writing results to disk.
-           Examples: "Build a script that does X", "Debug and fix this error",
-                     "Research and compare 5 products then write a report"
-
-Respond with ONLY one word — easy, moderate, or difficult — and nothing else.
-
-Task: {task}"""
-
-# Maps difficulty label → max_steps for the agent run
-DIFFICULTY_MAX_STEPS: dict[str, int] = {
-    "easy": 2,
-    "moderate": 4,
-    "difficult": 6,
-}
+    args = parser.parse_args(raw_args)
+    if launch_remainder is not None:
+        args.launch = launch_remainder
+    args.mode = "monitor"
+    return args
 
 
-def classify_difficulty(model, task: str) -> str:
-    """Pre-flight difficulty classification using the agent's own model.
-
-    Returns 'easy', 'moderate', or 'difficult'. Never raises — returns 'easy'
-    (the most conservative limit) on any failure so the run still proceeds.
-    """
-    from smolagents.models import ChatMessage, MessageRole
-
-    prompt = _DIFFICULTY_CLASSIFY_PROMPT.format(task=task)
-    messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
-    try:
-        response = model.generate(messages)
-        text = (response.content or "").strip().lower()
-        for key in ("difficult", "moderate", "easy"):  # longest match first
-            if key in text:
-                return key
-    except Exception:
-        pass
-    return "easy"
-
-
-def run_once(agent, task: str) -> str:
-    """Run a single task and return the result."""
-    result = agent.run(task)
-    return str(result)
-
-
-def interactive(agent):
-    """Simple REPL for interactive agent usage."""
-    print("XPU_Agents interactive mode (type 'quit' to exit)")
-    print("=" * 50)
-    while True:
-        try:
-            task = input("\n> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nBye.")
-            break
-        if not task or task.lower() in ("quit", "exit", "q"):
-            print("Bye.")
-            break
-        try:
-            result = run_once(agent, task)
-            print(f"\n{result}")
-        except Exception as e:
-            print(f"\nError: {e}")
+def _deterministic_report_body(filtered_events, state, storage) -> str:
+    event_lines = [
+        f"- [{e.severity.name}] {e.event_type.value}: {e.message}"
+        for e in filtered_events
+    ]
+    body_parts = [
+        "## Snapshot",
+        f"- PID: {state.pid}",
+        f"- Command: `{state.command}`",
+        f"- Elapsed: {state.elapsed_s:.0f}s",
+        f"- CPU: {state.cpu_pct:.1f}%",
+        f"- Peak RSS: {(state.peak_rss_bytes or 0) / 1e6:.1f}MB",
+        f"- Exit code: {state.exit_code if state.process_exited else 'running'}",
+        "",
+        "## Events",
+        *event_lines,
+    ]
+    if storage:
+        storage_parts = [
+            "",
+            "## Storage",
+            f"- Path: {storage.path}",
+            f"- Used: {storage.usage_pct:.1f}%",
+            f"- Free: {storage.free_bytes / 1e9:.1f}GB",
+        ]
+        if storage.write_rate_bytes_s > 0:
+            storage_parts.append(f"- Write rate: {storage.write_rate_bytes_s / 1e6:.1f}MB/s")
+        if storage.time_to_full_s is not None:
+            storage_parts.append(f"- Time to full: {storage.time_to_full_s:.0f}s")
+        body_parts.extend(storage_parts)
+    return "\n".join(body_parts)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="XPU_Agents — Local multi-agent system")
-    subparsers = parser.add_subparsers(dest="command")
+def _event_notification(filtered_events, state) -> tuple[str, str]:
+    primary = filtered_events[0]
+    script_name = _sanitize_process_name(state.command or "process")
+    title = f"{script_name} | {max(e.severity for e in filtered_events).name}: {primary.event_type.value}"
+    msg_parts = [primary.message, f"elapsed={state.elapsed_s:.0f}s"]
+    if state.process_exited:
+        msg_parts.append(f"exit={state.exit_code}")
+    return title, " | ".join(msg_parts)
 
-    # ── monitor subcommand ────────────────────────────────────────────────
-    mon_parser = subparsers.add_parser("monitor", help="Monitor a process and send notifications")
-    mon_group = mon_parser.add_mutually_exclusive_group(required=True)
-    mon_group.add_argument("--launch", nargs=argparse.REMAINDER, help="Command to launch and monitor")
-    mon_group.add_argument("--pid", type=int, help="PID of an existing process to attach to")
-    mon_group.add_argument("--name", type=str, help="Process name to find and attach to")
-    mon_parser.add_argument("--interval", type=float, default=10.0, help="Polling interval in seconds (default: 10)")
-    mon_parser.add_argument("--log", action="append", default=[], help="Log file path to watch (repeatable)")
-    mon_parser.add_argument("--watch-dir", action="append", default=[], help="Directory to monitor for disk usage (repeatable)")
-    mon_parser.add_argument("--keyword", action="append", default=[], help="Watch keyword in logs (repeatable)")
-    mon_parser.add_argument("--storage-threshold", type=float, default=90.0, help="Disk usage %% alert threshold (default: 90)")
-    mon_parser.add_argument("--max-duration", type=float, default=None, help="Max expected duration in seconds")
-    mon_parser.add_argument("--expected-output", action="append", default=[], help="Expected output file (repeatable)")
-    mon_parser.add_argument(
-        "--allow-child-name",
-        action="append",
-        default=[],
-        help="Allowed child process name (repeatable, case-insensitive). Use '*' to allow any child.",
-    )
-    mon_parser.add_argument(
-        "--allow-any-child",
-        action="store_true",
-        help="Allow any spawned child process (disable SUBPROCESS_SPAWNED warnings).",
-    )
-    mon_parser.add_argument("--ntfy-topic", default="xpu-monitor", help="ntfy.sh topic (default: xpu-monitor)")
-    mon_parser.add_argument("--ntfy-server", default="https://ntfy.sh", help="ntfy server URL")
-    mon_parser.add_argument("--reports-dir", default="reports", help="Report output directory (default: reports)")
-    mon_parser.add_argument("--model", "-m", default=None, dest="model", help="Model: qwen, lfm, gemma, gemini")
-    mon_parser.add_argument("--backend", "-b", default=None, help="Backend: ollama, llamacpp, or gemini")
-    mon_parser.add_argument("--no-dashboard", action="store_true", help="Disable the Rich TUI dashboard")
 
-    # ── default (chat) subcommand — preserve existing behaviour ───────────
-    parser.add_argument("task", nargs="?", help="Task to execute (omit for TUI)")
-    parser.add_argument("--tui", "-t", action="store_true", help="Launch TUI (default when no task given)")
-    parser.add_argument("--interactive", "-i", action="store_true", help="Simple REPL mode (no rich rendering)")
-    parser.add_argument("--web", "-w", action="store_true", help="Launch Gradio web UI")
-    parser.add_argument("--model", "-m", default=None, dest="model", help="Model: qwen, lfm, gemma, gemini")
-    parser.add_argument("--backend", "-b", default=None, dest="backend", help="Backend: ollama or llamacpp")
-    parser.add_argument("--port", "-p", type=int, default=7860, help="Web UI port (default: 7860)")
-    parser.add_argument("--profile", default="default", help="Specialization profile: default, sysadmin, developer, researcher")
-    parser.add_argument("--no-web-search", action="store_true", help="Disable web search tool")
-    parser.add_argument("--no-sandbox", action="store_true", help="Disable sandbox tools")
-    args = parser.parse_args()
+def _run_monitor(args) -> None:
+    import logging
+    import os
 
-    # ── monitor mode ──────────────────────────────────────────────────────
-    if args.command == "monitor":
-        import logging
-        import os
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from src.audit import AuditWriter, EventCoalescer
+    from src.event_detector import EventType, Severity
+    from src.evidence import EvidenceWriter
+    from src.incidents import IncidentMemory
+    from src.investigator import Investigator
+    from src.monitor import ProcessMonitor
+    from src.runbooks import load_runbooks, match_runbooks
 
-        from src.event_detector import Event, Severity
-        from src.monitor import ProcessMonitor
-        from src.audit import AuditWriter, EventCoalescer
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logger = logging.getLogger(__name__)
 
-        model = _build_monitor_model(backend=args.backend)
-        if model is None:
-            import logging as _log
-            _log.getLogger(__name__).warning(
-                "Running in standalone mode (no LLM). Events will be logged but not analysed."
-            )
-        else:
-            import logging as _log
-            _log.getLogger(__name__).info("LLM model ready: %s", type(model).__name__)
-
-        resolved_backend = (args.backend or os.environ.get("XPUAGENTS_BACKEND", "llamacpp")).lower()
-        backend_health_state = {"down_logged": False}
-        audit_writer = AuditWriter()
-        event_coalescer = EventCoalescer(window_s=30.0)
-        # Accumulates mid-run events until process exit so one report covers the whole run.
-        _pending_events: list = []
-
-        def on_events(events, state, log_summary, storage):
-            """Callback: when notable events fire, log + coalesce + audit + LLM/fallback."""
-            import logging as _log
-            _logger = _log.getLogger(__name__)
-            for e in events:
-                _logger.info("[%s] %s — %s", e.severity.name, e.event_type.value, e.message)
-            max_severity = max(e.severity for e in events)
-            has_completion = any(
-                e.severity in (Severity.SUCCESS, Severity.PARTIAL) for e in events
-            )
-            if max_severity < Severity.WARNING and not has_completion:
-                return  # INFO-only cycle, skip LLM
-
-            # ── Event coalescing ──────────────────────────────────────────
-            filtered_events, was_coalesced = event_coalescer.filter(events)
-            if not filtered_events:
-                _logger.debug("All events coalesced (debounced) — skipping cycle.")
-                return
-
-            # ── Consolidate mid-run events into the final exit report ─────
-            # Non-exit events below CRITICAL are buffered here.  The buffer
-            # is flushed (prepended) the moment the process exits or a true
-            # mid-run CRITICAL fires, so the LLM/fallback sees the full
-            # picture in one call and sends exactly one notification.
-            from src.event_detector import EventType as _EventType
-            _exit_types = {_EventType.PROCESS_EXITED, _EventType.PROCESS_CRASHED}
-            has_exit = any(e.event_type in _exit_types for e in filtered_events)
-            cycle_max_sev = max(e.severity for e in filtered_events)
-
-            if not has_exit and cycle_max_sev < Severity.CRITICAL:
-                _pending_events.extend(filtered_events)
-                _logger.info(
-                    "Buffering %d mid-run event(s) — will include in final exit report.",
-                    len(filtered_events),
-                )
-                return
-
-            # Flush buffer: prepend accumulated events so the LLM sees them
-            if _pending_events:
-                filtered_events = list(_pending_events) + list(filtered_events)
-                _pending_events.clear()
-                max_severity = max(e.severity for e in filtered_events)
-
-            # ── Begin audit record ────────────────────────────────────────
-            audit_rec = audit_writer.begin_cycle(filtered_events, state, log_summary, storage)
-            audit_rec.coalesced = was_coalesced
-
-            # Build observation text for the agent
-            obs_parts = [f"Process: {state.command} (PID {state.pid})"]
-            obs_parts.append(f"Elapsed: {state.elapsed_s:.0f}s, CPU: {state.cpu_pct:.1f}%, Peak RSS: {(state.peak_rss_bytes or 0) / 1e6:.1f}MB")
-            if state.process_exited:
-                obs_parts.append(f"EXITED with code {state.exit_code}")
-            obs_parts.append("")
-            obs_parts.append("Events:")
-            for e in filtered_events:
-                obs_parts.append(f"  [{e.severity.name}] {e.event_type.value}: {e.message}")
-            obs_parts.append("")
-            obs_parts.append(log_summary.for_llm())
-            if storage:
-                storage_line = f"\nStorage: {storage.path} — {storage.usage_pct:.1f}% used, {storage.free_bytes / 1e9:.1f}GB free"
-                if storage.write_rate_bytes_s > 0:
-                    storage_line += f", write rate: {storage.write_rate_bytes_s / 1e6:.1f}MB/s"
-                if storage.time_to_full_s is not None:
-                    storage_line += f", time to full: {storage.time_to_full_s:.0f}s"
-                obs_parts.append(storage_line)
-
-            observation = "\n".join(obs_parts)
-            audit_rec.observation_sent = observation
-
-            if model is not None:
-                from src.models import check_backend_health, try_restart_llamacpp_server
-                from src.prompts import MONITOR_SYSTEM_PROMPT
-
-                backend_ok, backend_msg = check_backend_health(resolved_backend)
-                audit_rec.backend_ok = backend_ok
-
-                # Attempt to restart llama.cpp if it died
-                if not backend_ok and resolved_backend == "llamacpp":
-                    _logger.warning(
-                        "LLM backend down (%s) — attempting restart...", backend_msg
-                    )
-                    audit_rec.backend_restart_attempted = True
-                    restart_ok, restart_msg = try_restart_llamacpp_server()
-                    audit_rec.backend_restart_success = restart_ok
-                    if restart_ok:
-                        _logger.info("Server restarted: %s", restart_msg)
-                        backend_ok = True
-                        audit_rec.backend_ok = True
-                    else:
-                        _logger.warning("Restart failed: %s", restart_msg)
-
-                if not backend_ok:
-                    if not backend_health_state["down_logged"]:
-                        _logger.warning(
-                            "LLM backend unavailable (%s) - using deterministic fallback outputs.",
-                            backend_msg,
-                        )
-                        backend_health_state["down_logged"] = True
-                else:
-                    backend_health_state["down_logged"] = False
-
-                if backend_ok:
-                    try:
-                        audit_rec.llm_called = True
-                        raw_response = model.generate_text(
-                            system_prompt=MONITOR_SYSTEM_PROMPT,
-                            user_message=observation,
-                        )
-                        audit_rec.llm_raw_response = raw_response
-
-                        report_body, notification_line = _parse_llm_response(raw_response)
-
-                        if report_body:
-                            report_res = _write_report_fallback(
-                                reports_dir=args.reports_dir,
-                                process_name=state.command or "process",
-                                status=max_severity.name,
-                                title="Monitor event summary",
-                                body=report_body,
-                            )
-                            _logger.info(report_res)
-                            if "written:" in report_res:
-                                audit_rec.report_path = report_res.split("written:", 1)[-1].strip()
-                            audit_rec.report_status = max_severity.name
-                        else:
-                            _logger.warning("LLM response did not contain a parseable report.")
-
-                        # Send notification via ntfy
-                        primary = filtered_events[0]
-                        script_name = _sanitize_process_name(state.command or "process")
-                        ntfy_title = f"{script_name} | {max_severity.name}: {primary.event_type.value}"
-                        ntfy_msg = notification_line or primary.message
-                        notif_res, ntfy_status = _send_ntfy_fallback(
-                            server=args.ntfy_server,
-                            topic=args.ntfy_topic,
-                            title=ntfy_title,
-                            message=ntfy_msg[:250],
-                            priority=max_severity.ntfy_priority,
-                            tags=max_severity.emoji_tag,
-                        )
-                        _logger.info(notif_res)
-                        audit_rec.ntfy_http_status = ntfy_status
-                        audit_rec.ntfy_response = notif_res
-
-                        audit_writer.commit(audit_rec)
-                        return
-                    except Exception as exc:
-                        logging.getLogger(__name__).error("LLM generation failed: %s", exc)
-                        audit_rec.llm_error = str(exc)
-                else:
-                    _logger.info("Skipping LLM analysis because backend is unavailable.")
-
-            # Deterministic fallback when LLM path is unavailable.
-            audit_rec.used_fallback = True
-            primary = filtered_events[0]
-            script_name = _sanitize_process_name(state.command or "process")
-            title = f"{script_name} | {max_severity.name}: {primary.event_type.value}"
-            msg_parts = [
-                primary.message,
-                f"elapsed={state.elapsed_s:.0f}s",
-            ]
-            if state.process_exited:
-                msg_parts.append(f"exit={state.exit_code}")
-            message = " | ".join(msg_parts)
-
-            event_lines = [
-                f"- [{e.severity.name}] {e.event_type.value}: {e.message}"
-                for e in filtered_events
-            ]
-            body_parts = [
-                "## Snapshot",
-                f"- PID: {state.pid}",
-                f"- Command: `{state.command}`",
-                f"- Elapsed: {state.elapsed_s:.0f}s",
-                f"- CPU: {state.cpu_pct:.1f}%",
-                f"- Peak RSS: {(state.peak_rss_bytes or 0) / 1e6:.1f}MB",
-                f"- Exit code: {state.exit_code if state.process_exited else 'running'}",
-                "",
-                "## Events",
-                *event_lines,
-            ]
-            if storage:
-                storage_parts = [
-                    "",
-                    "## Storage",
-                    f"- Path: {storage.path}",
-                    f"- Used: {storage.usage_pct:.1f}%",
-                    f"- Free: {storage.free_bytes / 1e9:.1f}GB",
-                ]
-                if storage.write_rate_bytes_s > 0:
-                    storage_parts.append(f"- Write rate: {storage.write_rate_bytes_s / 1e6:.1f}MB/s")
-                if storage.time_to_full_s is not None:
-                    storage_parts.append(f"- Time to full: {storage.time_to_full_s:.0f}s")
-                body_parts.extend(storage_parts)
-
-            report_res = _write_report_fallback(
-                reports_dir=args.reports_dir,
-                process_name=state.command or "process",
-                status=max_severity.name,
-                title="Monitor event summary",
-                body="\n".join(body_parts),
-            )
-            _logger.info(report_res)
-            # Extract report path from fallback result
-            if "written:" in report_res:
-                audit_rec.report_path = report_res.split("written:", 1)[-1].strip()
-            audit_rec.report_status = max_severity.name
-
-            notif_res, ntfy_status = _send_ntfy_fallback(
-                server=args.ntfy_server,
-                topic=args.ntfy_topic,
-                title=title,
-                message=message,
-                priority=max_severity.ntfy_priority,
-                tags=max_severity.emoji_tag,
-            )
-            _logger.info(notif_res)
-            audit_rec.ntfy_http_status = ntfy_status
-            audit_rec.ntfy_response = notif_res
-
-            audit_writer.commit(audit_rec)
-
-        monitor_kwargs = dict(
-            interval_s=args.interval,
-            log_paths=args.log or None,
-            watch_dirs=args.watch_dir or None,
-            watch_keywords=args.keyword or None,
-            storage_threshold_pct=args.storage_threshold,
-            max_duration_s=args.max_duration,
-            expected_outputs=args.expected_output or None,
-            allowed_child_names=args.allow_child_name or None,
-            allow_any_child=args.allow_any_child,
-            on_events=on_events,
-        )
-
-        if args.launch:
-            pm = ProcessMonitor.launch(args.launch, **monitor_kwargs)
-        elif args.pid:
-            pm = ProcessMonitor.attach(pid=args.pid, **monitor_kwargs)
-        else:
-            pm = ProcessMonitor.attach(name=args.name, **monitor_kwargs)
-
-        no_dash = getattr(args, "no_dashboard", False)
-        if no_dash:
-            pm.run()
-        else:
-            try:
-                from src.dashboard import MonitorDashboard
-                dash = MonitorDashboard(
-                    monitor=pm,
-                    backend=resolved_backend,
-                    model=args.model or "qwen",
-                )
-                dash.run()
-            except Exception as _dash_exc:
-                import logging as _log
-                _log.getLogger(__name__).warning(
-                    "Dashboard failed to start (%s) — falling back to headless mode.", _dash_exc
-                )
-                pm.run()
-        return
-
-    # ── original chat modes ───────────────────────────────────────────────
-    web_search = not args.no_web_search
-    sandbox = not args.no_sandbox
-    model_size = args.model or "qwen"
-    backend = args.backend  # None = read from env
-    profile = args.profile
-
-    if args.web:
-        from src.web_ui import create_ui
-        import gradio as gr
-        demo = create_ui(default_model=args.model, default_backend=args.backend)
-        demo.launch(server_name="0.0.0.0", server_port=args.port, theme=gr.themes.Soft())
-        return
-
-    if args.tui or (not args.task and not args.interactive):
-        from src.tui import run_tui
-        import os
-        if backend is None:
-            # Default to llamacpp for iGPU SYCL acceleration; override with env var
-            backend = os.environ.get("XPUAGENTS_BACKEND", "llamacpp").lower()
-        run_tui(
-            model_size=model_size,
-            backend=backend,
-            web_search=web_search,
-            sandbox=sandbox,
-            profile=profile,
-        )
-        return
-
-    agent = build_agent(
-        model_size=args.model,
-        backend=args.backend,
-        profile=profile,
-        enable_web_search=web_search,
-        enable_sandbox=sandbox,
-    )
-
-    if args.interactive:
-        interactive(agent)
+    resolved_backend = (args.backend or os.environ.get("XPUAGENTS_BACKEND", "llamacpp")).lower()
+    model = _build_monitor_model(backend=resolved_backend)
+    if model is None:
+        logger.warning("Running in deterministic mode (no local LLM analysis).")
     else:
-        result = run_once(agent, args.task)
-        print(result)
+        logger.info("LLM model ready: %s", type(model).__name__)
+
+    backend_health_state = {"down_logged": False}
+    audit_writer = AuditWriter()
+    event_coalescer = EventCoalescer(window_s=30.0)
+    pending_events: list = []
+    run_id_holder = {"value": args.run_id}
+    evidence_writer_holder = {"value": None}
+    incident_memory = IncidentMemory(args.incident_db)
+    runbooks = load_runbooks(args.runbooks_dir)
+    investigator = Investigator()
+
+    def on_events(events, state, log_summary, storage):
+        for event in events:
+            logger.info("[%s] %s - %s", event.severity.name, event.event_type.value, event.message)
+
+        max_severity = max(event.severity for event in events)
+        has_completion = any(event.severity in (Severity.SUCCESS, Severity.PARTIAL) for event in events)
+        if max_severity < Severity.WARNING and not has_completion:
+            return {"agent_called": False}
+
+        filtered_events, was_coalesced = event_coalescer.filter(events)
+        if not filtered_events:
+            logger.debug("All events coalesced (debounced) - skipping cycle.")
+            return {"agent_called": False, "coalesced": True}
+
+        exit_types = {EventType.PROCESS_EXITED, EventType.PROCESS_CRASHED}
+        has_exit = any(event.event_type in exit_types for event in filtered_events)
+        cycle_max_sev = max(event.severity for event in filtered_events)
+
+        if not has_exit and cycle_max_sev < Severity.CRITICAL:
+            pending_events.extend(filtered_events)
+            logger.info(
+                "Buffering %d mid-run event(s) - will include in final exit report.",
+                len(filtered_events),
+            )
+            return {"agent_called": False, "buffered": len(filtered_events)}
+
+        if pending_events:
+            filtered_events[:] = list(pending_events) + list(filtered_events)
+            pending_events.clear()
+            max_severity = max(event.severity for event in filtered_events)
+
+        if not run_id_holder["value"]:
+            run_id_holder["value"] = _new_run_id(state.command or "process")
+        if evidence_writer_holder["value"] is None:
+            evidence_writer_holder["value"] = EvidenceWriter(args.reports_dir, run_id_holder["value"])
+        evidence_writer = evidence_writer_holder["value"]
+
+        audit_rec = audit_writer.begin_cycle(filtered_events, state, log_summary, storage)
+        audit_rec.coalesced = was_coalesced
+        audit_rec.observation_sent = "Evidence IDs are authoritative; see reports run evidence.jsonl."
+
+        outcome = {
+            "agent_called": True,
+            "backend_ok": False,
+            "backend_restart_success": False,
+            "fallback_used": False,
+            "report_written": False,
+            "notification_attempted": False,
+        }
+
+        backend_failure = None
+        backend_ok = False
+        if model is not None:
+            from src.models import check_backend_health
+
+            backend_ok, backend_msg = check_backend_health(resolved_backend)
+            audit_rec.backend_ok = backend_ok
+            outcome["backend_ok"] = backend_ok
+            if not backend_ok:
+                backend_failure = backend_msg
+                if not backend_health_state["down_logged"]:
+                    logger.warning(
+                        "LLM backend unavailable (%s) - using deterministic RCA fallback.",
+                        backend_msg,
+                    )
+                    backend_health_state["down_logged"] = True
+            else:
+                backend_health_state["down_logged"] = False
+
+        state_data = _state_payload(state)
+        log_data = _log_payload(log_summary)
+        storage_data = _storage_payload(storage)
+        event_data = _events_payload(filtered_events)
+
+        records = []
+        records.append(evidence_writer.add("process_metrics", "Process metrics snapshot", state_data))
+        records.append(evidence_writer.add("events", f"{len(event_data)} monitor event(s)", {"events": event_data}, severity=max_severity.name))
+        records.append(evidence_writer.add("log_findings", f"{log_summary.error_count} error(s), {log_summary.warning_count} warning(s)", log_data))
+        if storage_data:
+            records.append(evidence_writer.add("storage_state", f"Storage {storage.path}: {storage.usage_pct:.1f}% used", storage_data))
+        if state.child_pids:
+            records.append(evidence_writer.add("child_processes", f"{len(state.child_pids)} child process(es)", {"child_pids": state.child_pids, "child_names": state.child_names}))
+        if state.network_connections:
+            records.append(evidence_writer.add("network_connections", f"{len(state.network_connections)} network connection(s)", {"connections": state_data["network_connections"]}))
+        if backend_failure:
+            records.append(evidence_writer.add("backend_health", "llama.cpp backend unavailable", {"backend": resolved_backend, "message": backend_failure}, severity="WARNING"))
+
+        context_text = "\n".join(record.summary + " " + str(record.payload) for record in records)
+        matched_runbooks = match_runbooks(
+            runbooks,
+            {
+                "events": event_data,
+                "command": state.command,
+                "exit_code": state.exit_code,
+                "text": context_text,
+                "backend_failure": backend_failure or "",
+            },
+        )
+        for runbook in matched_runbooks:
+            records.append(evidence_writer.add("runbook_match", f"Matched runbook: {runbook.name}", {"path": runbook.path, "name": runbook.name}))
+
+        prior_incidents = incident_memory.retrieve_similar(
+            events=event_data,
+            command=state.command,
+            limit=3,
+        )
+        for incident in prior_incidents:
+            records.append(evidence_writer.add("prior_incident", f"Similar prior incident: {incident.run_id}", {"run_id": incident.run_id, "root_cause_label": incident.root_cause_label, "report_path": incident.report_path}))
+
+        deterministic_rca = investigator.investigate(
+            evidence=records,
+            events=event_data,
+            state=state_data,
+            log_summary=log_data,
+            storage=storage_data,
+            runbooks=matched_runbooks,
+            prior_incidents=prior_incidents,
+            backend_failure=backend_failure,
+        )
+        rca = deterministic_rca
+        report_markdown = deterministic_rca.to_markdown()
+        notification_line = deterministic_rca.summary
+
+        evidence_ids = [record.id for record in records]
+        rca_observation = _build_rca_observation(
+            evidence_records=records,
+            events=event_data,
+            state=state_data,
+            log_summary=log_data,
+            storage=storage_data,
+            runbooks=matched_runbooks,
+            prior_incidents=prior_incidents,
+        )
+        audit_rec.observation_sent = rca_observation
+
+        if model is not None and backend_ok and backend_failure is None:
+            try:
+                audit_rec.llm_called = True
+                raw_response = _generate_rca_report_text(model, rca_observation)
+                audit_rec.llm_raw_response = raw_response
+                report_body, llm_notification = _parse_llm_output(raw_response)
+                if _llm_rca_report_is_valid(report_body, evidence_ids):
+                    report_markdown = report_body
+                    notification_line = llm_notification or _extract_executive_summary(report_body) or deterministic_rca.summary
+                    audit_rec.used_fallback = False
+                    outcome["fallback_used"] = False
+                    logger.info("LLM RCA report generated successfully.")
+                else:
+                    audit_rec.llm_error = "LLM RCA response missing required sections or evidence references"
+                    audit_rec.used_fallback = True
+                    outcome["fallback_used"] = True
+                    logger.warning("LLM RCA response was malformed or ungrounded; using deterministic fallback.")
+            except Exception as exc:
+                audit_rec.llm_error = str(exc)
+                audit_rec.used_fallback = True
+                outcome["fallback_used"] = True
+                logger.error("LLM RCA generation failed: %s", exc)
+        else:
+            audit_rec.used_fallback = True
+            outcome["fallback_used"] = True
+
+        report_res = _write_rca_report(
+            reports_dir=args.reports_dir,
+            run_id=run_id_holder["value"],
+            markdown=report_markdown,
+        )
+        logger.info(report_res)
+        if "written:" in report_res:
+            audit_rec.report_path = report_res.split("written:", 1)[-1].strip()
+            outcome["report_written"] = True
+        audit_rec.report_status = max_severity.name
+        audit_rec.evidence_ids = evidence_ids
+
+        incident_memory.insert(
+            run_id=run_id_holder["value"],
+            events=event_data,
+            root_cause_label=rca.root_cause_label,
+            summary=rca.summary,
+            evidence_snippets=[record.summary for record in records[:8]],
+            report_path=audit_rec.report_path or "",
+            profile=args.model or resolved_backend,
+            command=state.command,
+        )
+
+        title, message = _event_notification(filtered_events, state)
+        notif_res, ntfy_status = _send_ntfy_fallback(
+            server=args.ntfy_server,
+            topic=args.ntfy_topic,
+            title=title,
+            message=notification_line[:250] or message,
+            priority=max_severity.ntfy_priority,
+            tags=max_severity.emoji_tag,
+        )
+        logger.info(notif_res)
+        audit_rec.ntfy_http_status = ntfy_status
+        audit_rec.ntfy_response = notif_res
+        outcome["notification_attempted"] = True
+        audit_writer.commit(audit_rec)
+        return outcome
+
+    monitor_kwargs = dict(
+        interval_s=args.interval,
+        log_paths=args.log or None,
+        watch_dirs=args.watch_dir or None,
+        watch_keywords=args.keyword or None,
+        storage_threshold_pct=args.storage_threshold,
+        max_duration_s=args.max_duration,
+        expected_outputs=args.expected_output or None,
+        allowed_child_names=args.allow_child_name or None,
+        allow_any_child=args.allow_any_child,
+        on_events=on_events,
+    )
+
+    if args.launch:
+        pm = ProcessMonitor.launch(args.launch, **monitor_kwargs)
+    elif args.pid:
+        pm = ProcessMonitor.attach(pid=args.pid, **monitor_kwargs)
+    else:
+        pm = ProcessMonitor.attach(name=args.name, **monitor_kwargs)
+
+    if args.no_dashboard:
+        pm.run()
+        return
+
+    try:
+        from src.dashboard import MonitorDashboard
+
+        dash = MonitorDashboard(
+            monitor=pm,
+            backend=resolved_backend,
+            model=args.model or "local",
+        )
+        dash.run()
+    except Exception as exc:
+        logger.warning("Dashboard failed to start (%s) - falling back to headless mode.", exc)
+        pm.run()
+
+
+def main() -> None:
+    args = _parse_args()
+    if getattr(args, "mode", "monitor") == "bench":
+        from src.benchmark import run_benchmark
+
+        output_path, summary_path = run_benchmark(
+            base_url=args.base_url,
+            profile=args.profile,
+            prompt_set=args.prompt_set,
+            runs=args.runs,
+            output=args.output,
+        )
+        print(f"Benchmark written: {output_path}")
+        print(f"Summary written: {summary_path}")
+        return
+    _run_monitor(args)
 
 
 if __name__ == "__main__":

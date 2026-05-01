@@ -6,9 +6,9 @@ Keep XPU_Agents focused on local process monitoring, event detection, reporting,
 
 ## Scope
 
-In scope: attach or launch monitoring from CLI; classify runtime events from process, logs, and storage; generate reports and notifications; use `local`, `local-then-gemini`, and `deterministic` modes.
+In scope: attach or launch monitoring from CLI; classify runtime events from process, logs, and storage; generate reports and notifications; use local `llamacpp` mode or deterministic-only mode.
 
-Out of scope: chat UI flows, web UI flows, and Ollama runtime backend support.
+Out of scope: chat UI flows, web UI flows, Gemini/cloud fallback, and Ollama runtime backend support.
 
 ## Status Snapshot
 
@@ -33,7 +33,7 @@ In progress: full monitor-focused test sweep and follow-up fixes where required.
 ## Validation Command
 
 ```powershell
-uv run python -m src.agent_core --llm-mode deterministic --ntfy-server http://127.0.0.1:9 --reports-dir reports/smoke --interval 0.5 --launch python tests/workloads/clean_success.py
+uv run python -m src.agent_core monitor --backend none --ntfy-server http://127.0.0.1:9 --reports-dir reports/smoke --interval 0.5 --no-dashboard --launch python tests/workloads/clean_success.py
 ```
 
 Expected behavior: monitor exits cleanly; a markdown report is produced under `reports/smoke/`; ntfy test endpoint failure does not crash the monitor.

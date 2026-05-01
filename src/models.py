@@ -1,11 +1,10 @@
-"""Minimal model handles for XPU_Agents monitor.
+"""Minimal llama.cpp model handle for XPU_Agents monitor.
 
-Provides direct HTTP / SDK calls for text generation.
-No agent framework, no tool calling, no multi-step loops.
+The monitor uses direct HTTP text generation only. There is no agent framework,
+tool calling, or cloud fallback in this module.
 """
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import time
@@ -13,22 +12,24 @@ from pathlib import Path
 
 import requests
 
-LLAMA_CPP_BASE = "http://localhost:8080/v1"
+DEFAULT_LLAMA_CPP_BASE = "http://localhost:8080/v1"
+LLAMA_CPP_BASE = os.environ.get("LLAMA_CPP_BASE", DEFAULT_LLAMA_CPP_BASE)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
+def _normalize_llamacpp_base(base: str | None = None) -> str:
+    """Return a llama.cpp server base URL without the trailing /v1."""
+    value = (base or os.environ.get("LLAMA_CPP_BASE") or DEFAULT_LLAMA_CPP_BASE).rstrip("/")
+    if value.endswith("/v1"):
+        value = value[:-3]
+    return value
 
-# ── llama.cpp direct HTTP ─────────────────────────────────────────────────────
 
 class LlamaCppHandle:
     """Lightweight handle for llama.cpp server text generation."""
 
-    def __init__(self, model_id: str = "default", llamacpp_base: str = LLAMA_CPP_BASE):
+    def __init__(self, model_id: str = "default", llamacpp_base: str | None = None):
         self.model_id = model_id
-        base = llamacpp_base.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        self.llamacpp_base = base
+        self.llamacpp_base = _normalize_llamacpp_base(llamacpp_base)
 
     def generate_text(self, system_prompt: str, user_message: str, **kwargs) -> str:
         """Single completion call via /v1/chat/completions."""
@@ -46,194 +47,105 @@ class LlamaCppHandle:
         return (data["choices"][0]["message"]["content"] or "").strip()
 
 
-# ── Gemini SDK ────────────────────────────────────────────────────────────────
-
-class GeminiModel:
-    """Lightweight Gemini wrapper for text generation only."""
-
-    def __init__(self, model_id: str = DEFAULT_GEMINI_MODEL):
-        try:
-            from google import genai
-        except ImportError:
-            raise ImportError(
-                "google-genai required for Gemini. Install: pip install google-genai"
-            )
-        api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("Set GOOGLE_API_KEY or GEMINI_API_KEY for Gemini backend")
-        self.model_id = model_id
-        self._client = genai.Client(api_key=api_key)
-
-    @staticmethod
-    def _retry_delay(exc: Exception, attempt: int) -> float | None:
-        """Return retry delay in seconds for transient Gemini errors, else None."""
-        import re
-
-        text = str(exc)
-        if not any(k in text for k in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
-            return None
-        m = re.search(r"'retryDelay':\s*'(?P<s>\d+)s'", text)
-        if m:
-            return float(m.group("s"))
-        return min(20.0, float(2 ** attempt))
-
-    def generate_text(self, system_prompt: str, user_message: str, **kwargs) -> str:
-        """Single text generation call. Returns the generated text."""
-        from google.genai import types
-
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=kwargs.get("temperature", 0.2),
-            max_output_tokens=kwargs.get("max_tokens", 700),
-        )
-        contents = [types.Content(role="user", parts=[types.Part(text=user_message)])]
-
-        for attempt in range(3):
-            try:
-                response = self._client.models.generate_content(
-                    model=self.model_id,
-                    contents=contents,
-                    config=config,
-                )
-                text = getattr(response, "text", None)
-                if not text:
-                    candidates = getattr(response, "candidates", None) or []
-                    if candidates:
-                        parts = getattr(
-                            getattr(candidates[0], "content", None), "parts", []
-                        ) or []
-                        text = "\n".join(
-                            getattr(p, "text", "") for p in parts
-                        ).strip()
-                if not text:
-                    if attempt < 2:
-                        time.sleep(min(6.0, 1.5 * (attempt + 1)))
-                        continue
-                    raise RuntimeError("Gemini returned no content")
-                return text.strip()
-            except Exception as exc:
-                delay = self._retry_delay(exc, attempt + 1)
-                if delay is None or attempt == 2:
-                    raise
-                time.sleep(delay)
-        raise RuntimeError("Gemini generation failed after retries")
-
-
-# ── Shared utilities ──────────────────────────────────────────────────────────
-
 def _post_with_retry(url: str, body: dict, timeout: int = 300) -> dict:
-    """POST JSON with connection retry."""
+    """POST JSON with short connection retry."""
+    last_exc: Exception | None = None
     for attempt in range(3):
         try:
             resp = requests.post(url, json=body, timeout=timeout)
             resp.raise_for_status()
             return resp.json()
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as exc:
+            last_exc = exc
             if attempt == 2:
                 raise
             time.sleep(1.0 * (attempt + 1))
+    raise RuntimeError("llama.cpp request failed") from last_exc
 
 
-def _resolve_gemini_model(model_size: str | None) -> str:
-    """Resolve Gemini model aliases and environment override."""
-    env_model = (os.environ.get("XPUAGENTS_GEMINI_MODEL") or "").strip()
-    norm = (model_size or "").strip().lower()
-
-    if not norm or norm in {"gemini", "flash-lite", "gemini-lite"}:
-        return env_model or DEFAULT_GEMINI_MODEL
-    if norm in {"flash", "gemini-flash"}:
-        return "gemini-2.5-flash"
-    if "gemini" in norm:
-        return (model_size or "").strip()
-    return env_model or DEFAULT_GEMINI_MODEL
-
-
-def get_model(
-    backend: str,
-    gemini_model: str | None = None,
-    **kwargs,
-) -> LlamaCppHandle | GeminiModel:
+def get_model(backend: str | None = "llamacpp", **kwargs) -> LlamaCppHandle | None:
     """Create a model handle for text generation.
 
-    Returns LlamaCppHandle or GeminiModel.
+    Supported backends:
+    - llamacpp: OpenAI-compatible llama.cpp server
+    - none/deterministic: no model handle; caller should use deterministic fallback
     """
-    if backend == "gemini":
-        model_id = _resolve_gemini_model(gemini_model)
-        return GeminiModel(model_id=model_id)
+    backend_norm = (backend or "llamacpp").lower()
+    if backend_norm in {"none", "deterministic", "off"}:
+        return None
 
-    if backend == "llamacpp":
-        base = kwargs.get("api_base", LLAMA_CPP_BASE)
-        base_stripped = base.rstrip("/")
-        if base_stripped.endswith("/v1"):
-            base_stripped = base_stripped[:-3]
-        # Detect actual loaded model from server
-        model_id = "default"
-        try:
-            r = requests.get(f"{base_stripped}/v1/models", timeout=2)
-            if r.status_code == 200:
-                models = r.json().get("data", [])
-                if models:
-                    model_id = models[0].get("id", "default")
-        except Exception:
-            pass
-        return LlamaCppHandle(model_id=model_id, llamacpp_base=base)
+    if backend_norm != "llamacpp":
+        raise ValueError(f"Unsupported backend '{backend}'. Use 'llamacpp' or 'none'.")
 
-    raise ValueError(f"Unsupported backend '{backend}'. Use 'llamacpp' or 'gemini'.")
+    base = kwargs.get("api_base") or os.environ.get("LLAMA_CPP_BASE") or DEFAULT_LLAMA_CPP_BASE
+    base_stripped = _normalize_llamacpp_base(base)
+    model_id = "default"
+    try:
+        r = requests.get(f"{base_stripped}/v1/models", timeout=2)
+        if r.status_code == 200:
+            models = r.json().get("data", [])
+            if models:
+                model_id = models[0].get("id", "default")
+    except Exception:
+        pass
+    return LlamaCppHandle(model_id=model_id, llamacpp_base=base_stripped)
 
-
-# ── Backend health & restart ─────────────────────────────────────────────────
 
 def check_backend_health(backend: str, model_id: str | None = None) -> tuple[bool, str]:
     """Ping the inference backend. Returns (ok, human-readable message)."""
-    if backend == "llamacpp":
-        health_url = LLAMA_CPP_BASE.replace("/v1", "") + "/health"
-        try:
-            r = requests.get(health_url, timeout=3)
-            if r.status_code == 200:
-                return True, "llamacpp server is running"
-            return False, f"llamacpp server returned HTTP {r.status_code}"
-        except requests.exceptions.ConnectionError:
-            return False, (
-                "**llamacpp server is not running.**\n\n"
-                "Start it first:\n```\nxpu server\n```\n"
-                "Wait for `listening` to appear (first start has SYCL JIT compilation \u2014 1\u20133 min)."
-            )
-        except Exception as e:
-            return False, f"llamacpp health check failed: {e}"
+    backend_norm = (backend or "llamacpp").lower()
+    if backend_norm in {"none", "deterministic", "off"}:
+        return False, "local LLM backend disabled"
 
-    if backend == "gemini":
-        if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
-            return True, "Gemini API key is configured"
-        return False, "Gemini API key not configured"
+    if backend_norm != "llamacpp":
+        return False, f"Unknown backend '{backend}'"
 
-    return False, f"Unknown backend '{backend}'"
+    health_url = _normalize_llamacpp_base() + "/health"
+    try:
+        r = requests.get(health_url, timeout=3)
+        if r.status_code == 200:
+            return True, "llamacpp server is running"
+        return False, f"llamacpp server returned HTTP {r.status_code}"
+    except requests.exceptions.ConnectionError:
+        return False, (
+            "**llamacpp server is not running.**\n\n"
+            "Start it first:\n```\nxpu server\n```\n"
+            "Wait for `listening` to appear (first start has SYCL JIT compilation - 1-3 min)."
+        )
+    except Exception as exc:
+        return False, f"llamacpp health check failed: {exc}"
 
 
 def try_restart_llamacpp_server() -> tuple[bool, str]:
-    """Attempt to restart the llamacpp server using env vars set by xpu.bat.
+    """Attempt to restart llama.cpp using env vars set by xpu.bat.
 
-    Returns (success, message).  Blocks for up to ~3 minutes while polling.
-    Only works when launched via xpu.bat, because LLAMA_BIN and MODEL must
-    be present in the environment.
+    Returns (success, message). Blocks for up to about 3 minutes while polling.
+    Only works when launched via xpu.bat, because LLAMA_BIN and MODEL must be
+    present in the environment.
     """
-    # ── Resolve binary ─────────────────────────────────────────────────────
     llama_bin = os.environ.get("LLAMA_BIN", "")
     if not llama_bin:
-        return False, "LLAMA_BIN env var not set — cannot auto-restart"
+        return False, "LLAMA_BIN env var not set - cannot auto-restart"
     exe = Path(llama_bin) / "llama-server.exe"
 
     if not exe.exists():
         return False, f"llama-server binary not found at {exe}"
 
-    # ── Resolve model ───────────────────────────────────────────────────────
     model = os.environ.get("MODEL", "")
     if not model or not Path(model).exists():
         return False, "MODEL env var not set or file not found"
 
-    # ── Build command (mirrors xpu.bat server args) ────────────────────────
+    base = _normalize_llamacpp_base()
+    if not (base.startswith("http://127.0.0.1:") or base.startswith("http://localhost:")):
+        return False, "LLAMA_CPP_BASE points to a remote server; auto-restart is unavailable"
+
     reasoning_env = os.environ.get("REASONING", "--reasoning-format none")
     reasoning_args = reasoning_env.split() if reasoning_env.strip() else []
     server_log = os.environ.get("SERVER_LOG", "")
+
+    host = "0.0.0.0"
+    port = "8080"
+    port = base.rsplit(":", 1)[-1].split("/", 1)[0]
 
     cmd = [
         str(exe), "-m", model,
@@ -242,24 +154,22 @@ def try_restart_llamacpp_server() -> tuple[bool, str]:
         "--no-cache-prompt", "--cache-reuse", "0",
         "-ctk", "q8_0", "-ctv", "q8_0",
         "--mmap", "-sm", "none", "-mg", "0",
-        "--host", "0.0.0.0", "--port", "8080",
+        "--host", host, "--port", port,
         "--jinja",
     ] + reasoning_args + ["--timeout", "120"]
 
-    # ── Kill any stale server process ───────────────────────────────────────
     subprocess.run(
         ["taskkill", "/F", "/IM", "llama-server.exe"],
         capture_output=True,
     )
     time.sleep(1)
 
-    # ── Launch in background ────────────────────────────────────────────────
     try:
         extra: dict = {}
         log_handle = None
         if server_log:
             Path(server_log).parent.mkdir(parents=True, exist_ok=True)
-            log_handle = open(server_log, "ab")  # noqa: SIM115 (intentional long-lived handle)
+            log_handle = open(server_log, "ab")  # noqa: SIM115
             extra = {"stdout": log_handle, "stderr": log_handle}
         else:
             extra = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
@@ -268,9 +178,8 @@ def try_restart_llamacpp_server() -> tuple[bool, str]:
     except Exception as exc:
         return False, f"Failed to start server process: {exc}"
 
-    # ── Poll /health until ready ────────────────────────────────────────────
-    health_url = LLAMA_CPP_BASE.replace("/v1", "") + "/health"
-    for _ in range(90):  # up to 3 min (90 × 2 s)
+    health_url = _normalize_llamacpp_base() + "/health"
+    for _ in range(90):
         time.sleep(2)
         try:
             r = requests.get(health_url, timeout=3)

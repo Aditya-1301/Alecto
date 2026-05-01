@@ -147,13 +147,28 @@ class MonitorDashboard:
             self.ds.agent_status = "thinking"
             if self._live:
                 self._live.update(self._render())
+            outcome = None
             if orig_on_events:
                 try:
-                    orig_on_events(events, state, log_summary, storage)
+                    outcome = orig_on_events(events, state, log_summary, storage)
                 except Exception:
                     self.ds.agent_status = "error"
                     raise
-            self.ds.agent_calls += 1
+            if isinstance(outcome, dict):
+                if outcome.get("agent_called", True):
+                    self.ds.agent_calls += 1
+                if outcome.get("report_written"):
+                    self.ds.reports_written += 1
+                if outcome.get("notification_attempted"):
+                    self.ds.notifications_sent += 1
+                if outcome.get("fallback_used"):
+                    self.ds.fallback_calls += 1
+                if "backend_ok" in outcome:
+                    self.ds.backend_ok = bool(outcome["backend_ok"])
+                if outcome.get("backend_restart_success"):
+                    self.ds.restarts += 1
+            else:
+                self.ds.agent_calls += 1
             self.ds.agent_status = "idle"
 
         self.monitor._on_poll = on_poll

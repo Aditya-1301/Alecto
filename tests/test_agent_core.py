@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+from argparse import Namespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import src.agent_core as agent_core
+from src.event_detector import Event, EventType, Severity
+from src.log_analyzer import LogSummary
+from src.monitor import MonitorState
 
 
 class TestSanitizeProcessName:
@@ -67,17 +71,6 @@ class TestFallbackReport:
         assert "Fallback report written:" in out
         created_path = out.split("written:", 1)[1].strip()
         assert os.path.exists(created_path)
-
-
-class TestGeminiKeyDetection:
-    def test_has_gemini_key_false(self, monkeypatch):
-        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert agent_core._has_gemini_key() is False
-
-    def test_has_gemini_key_true(self, monkeypatch):
-        monkeypatch.setenv("GOOGLE_API_KEY", "x")
-        assert agent_core._has_gemini_key() is True
 
 
 class _FakeProgress:
@@ -180,6 +173,29 @@ class TestParseArgs:
         args = agent_core._parse_args()
         assert args.pid == 42
 
+    def test_backend_none_supported(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["agent_core.py", "--pid", "42", "--backend", "none"])
+        args = agent_core._parse_args()
+        assert args.backend == "none"
+
+    def test_parse_run_subcommand(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["xpu-monitor", "run", "python", "script.py", "--flag"])
+        args = agent_core._parse_args()
+        assert args.launch == ["python", "script.py", "--flag"]
+
+    def test_parse_separator_command_with_monitor_options(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["xpu-monitor", "--backend", "none", "--", "python", "-m", "pytest", "-q"])
+        args = agent_core._parse_args()
+        assert args.backend == "none"
+        assert args.launch == ["python", "-m", "pytest", "-q"]
+
+    def test_parse_benchmark(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["xpu-monitor", "bench", "--profile", "sycl-q8kv", "--runs", "1"])
+        args = agent_core._parse_args()
+        assert args.mode == "bench"
+        assert args.profile == "sycl-q8kv"
+        assert args.runs == 1
+
 
 class TestBuildMonitorModel:
     def test_build_monitor_model_returns_model(self):
@@ -197,6 +213,10 @@ class TestBuildMonitorModel:
             )
         assert model is None
 
+    def test_build_monitor_model_returns_none_when_disabled(self):
+        model = agent_core.build_monitor_model(backend="none")
+        assert model is None
+
 
 class TestGenerateReportText:
     def test_generate_report_text_calls_model(self):
@@ -211,6 +231,13 @@ class TestGenerateReportText:
         mock_model.generate_text.side_effect = RuntimeError("down")
         with pytest.raises(RuntimeError):
             agent_core._generate_report_text(mock_model, "test observation")
+
+    def test_generate_rca_report_text_calls_model(self):
+        mock_model = MagicMock()
+        mock_model.generate_text.return_value = "===REPORT===\n## Summary\nx\n===END==="
+        result = agent_core._generate_rca_report_text(mock_model, "test observation")
+        assert "Summary" in result
+        mock_model.generate_text.assert_called_once()
 
 
 class TestParseLlmOutput:
@@ -237,6 +264,102 @@ class TestParseLlmOutput:
         _, notif = agent_core._parse_llm_output(text)
         assert len(notif) <= 300
         assert notif.endswith("...")  # word-boundary truncation appends ellipsis
+
+
+class TestRcaLlmPath:
+    def test_llm_rca_report_validation_requires_sections_and_evidence_id(self):
+        report = (
+            "## Summary\nx\n"
+            "## Likely Root Cause\nx\n"
+            "## Supporting Evidence\n- ev_123\n"
+            "## Rejected Alternatives\n- x\n"
+            "## Next Actions\n- x\n"
+            "## Raw Evidence References\n- ev_123\n"
+        )
+        assert agent_core._llm_rca_report_is_valid(report, ["ev_123"])
+        assert not agent_core._llm_rca_report_is_valid(report.replace("ev_123", "ev_missing"), ["ev_123"])
+
+    def test_monitor_uses_llm_when_backend_is_healthy(self, monkeypatch, tmp_path):
+        class FakeModel:
+            def __init__(self):
+                self.calls = []
+
+            def generate_text(self, system_prompt, user_message, **kwargs):
+                self.calls.append((system_prompt, user_message))
+                import re
+
+                evidence_id = re.search(r"ev_[0-9a-f]{16}", user_message).group(0)
+                return (
+                    "===REPORT===\n"
+                    "## Summary\nLLM-generated RCA.\n\n"
+                    "## Likely Root Cause\nA test assertion failed. Confidence: high.\n\n"
+                    f"## Supporting Evidence\n- {evidence_id}: event evidence.\n\n"
+                    "## Rejected Alternatives\n- Backend outage was not observed.\n\n"
+                    "## Next Actions\n- Fix the failing assertion.\n\n"
+                    f"## Raw Evidence References\n- {evidence_id}\n"
+                    "===NOTIFICATION===\nLLM RCA generated\n===END==="
+                )
+
+        fake_model = FakeModel()
+
+        class FakeProcessMonitor:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            @classmethod
+            def launch(cls, command, **kwargs):
+                return cls(**kwargs)
+
+            def run(self):
+                self.kwargs["on_events"](
+                    [Event(EventType.PROCESS_EXITED, Severity.CRITICAL, "Process exited with non-zero code 1", {"exit_code": 1})],
+                    MonitorState(
+                        pid=1,
+                        command="python fail.py",
+                        process_exited=True,
+                        exit_code=1,
+                        elapsed_s=1.0,
+                        child_pids=[],
+                        child_names={},
+                    ),
+                    LogSummary(error_count=1, error_lines=["AssertionError: expected true"], total_lines=1),
+                    None,
+                )
+
+        monkeypatch.setattr(agent_core, "_build_monitor_model", lambda backend=None: fake_model)
+        monkeypatch.setattr("src.models.check_backend_health", lambda backend: (True, "ok"))
+        monkeypatch.setattr("src.monitor.ProcessMonitor", FakeProcessMonitor)
+        monkeypatch.setattr(agent_core, "_send_ntfy_fallback", lambda **kwargs: ("sent", 200))
+
+        args = Namespace(
+            backend="llamacpp",
+            run_id="llm_run",
+            reports_dir=str(tmp_path / "reports"),
+            runbooks_dir=str(tmp_path / "runbooks"),
+            incident_db=str(tmp_path / "incidents.db"),
+            interval=0.1,
+            log=[],
+            watch_dir=[],
+            keyword=[],
+            storage_threshold=90.0,
+            max_duration=None,
+            expected_output=[],
+            allow_child_name=[],
+            allow_any_child=False,
+            launch=["python", "fail.py"],
+            pid=None,
+            name=None,
+            no_dashboard=True,
+            model=None,
+            ntfy_server="http://127.0.0.1:9",
+            ntfy_topic="xpu-monitor",
+        )
+
+        agent_core._run_monitor(args)
+
+        assert fake_model.calls
+        report = (tmp_path / "reports" / "llm_run" / "rca_report.md").read_text(encoding="utf-8")
+        assert "LLM-generated RCA" in report
 
 
 class TestExtractExecutiveSummary:

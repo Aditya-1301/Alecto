@@ -44,14 +44,13 @@ ProcessMonitor.run()
 on_events(events, state, log_summary, storage)
   -> determine highest severity and event context
   -> build observation payload
-  -> execute llm-mode strategy
+  -> execute local-backend strategy
 ```
 
-LLM strategy behavior:
+Backend strategy behavior:
 
-- local: check local backend health, run monitor agent with local model, and use deterministic fallback if local is unavailable or call fails.
-- local-then-gemini: try local first, then Gemini if local fails and a Gemini key exists, else use deterministic fallback.
-- deterministic: skip LLM calls entirely and write report plus notification directly.
+- llamacpp: check local backend health, run one local text-generation call, and use deterministic fallback if local is unavailable, malformed, or fails.
+- none/deterministic/off: skip LLM calls entirely and write report plus notification directly.
 
 ## LLM Report Generation Flow
 

@@ -65,6 +65,8 @@ def test_monitor_cli_deterministic_launch(tmp_path):
         "none",
         "--reports-dir",
         str(reports_dir),
+        "--incident-db",
+        str(tmp_path / "incidents.db"),
         "--ntfy-server",
         "http://127.0.0.1:9",  # immediate connection refusal -> fast failure path
         "--interval",
@@ -86,3 +88,44 @@ def test_monitor_cli_deterministic_launch(tmp_path):
 
     reports = list(reports_dir.rglob("*.md"))
     assert reports, "Expected at least one report to be generated in deterministic mode"
+    evidence = list(reports_dir.rglob("evidence.jsonl"))
+    assert evidence, "Expected structured evidence JSONL"
+    assert (tmp_path / "incidents.db").exists()
+
+
+@pytest.mark.integration
+def test_xpu_monitor_separator_launch_deterministic(tmp_path):
+    project_root = Path(__file__).resolve().parent.parent
+    reports_dir = tmp_path / "reports"
+    workload = project_root / "tests" / "workloads" / "flaky_tests.py"
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "src.agent_core",
+        "--backend",
+        "none",
+        "--reports-dir",
+        str(reports_dir),
+        "--incident-db",
+        str(tmp_path / "incidents.db"),
+        "--ntfy-server",
+        "http://127.0.0.1:9",
+        "--interval",
+        "0.2",
+        "--",
+        sys.executable,
+        str(workload),
+    ]
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(project_root),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert list(reports_dir.rglob("rca_report.md"))
+    assert list(reports_dir.rglob("evidence.jsonl"))

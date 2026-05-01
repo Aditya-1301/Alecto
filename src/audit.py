@@ -38,12 +38,14 @@ class AuditRecord:
 
     # Detected events
     events: list[dict[str, Any]] = field(default_factory=list)
+    evidence_ids: list[str] = field(default_factory=list)
     max_severity: str = ""
     coalesced: bool = False  # True if this cycle was merged from debounce window
 
     # LLM interaction
     observation_sent: str = ""
     llm_called: bool = False
+    llm_raw_response: str | None = None
     llm_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     llm_tool_outputs: list[dict[str, Any]] = field(default_factory=list)
     llm_error: str | None = None

@@ -1,5 +1,4 @@
 """Shared pytest fixtures and configuration for XPU_Agents tests."""
-import os
 import pathlib
 import pytest
 
@@ -20,17 +19,11 @@ def skip_if_no_backend(backend: str = "llamacpp") -> None:
     """Skip the current test if the specified backend is unreachable."""
     import requests
 
-    if backend == "llamacpp":
-        url = "http://localhost:8080/health"
-    elif backend == "gemini":
-        import os
-        if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
-            return
-        pytest.skip("gemini backend requested but GOOGLE_API_KEY/GEMINI_API_KEY is not set")
-        return
-    else:
+    if backend != "llamacpp":
         pytest.skip(f"Unknown backend '{backend}'")
         return
+
+    url = "http://localhost:8080/health"
 
     try:
         r = requests.get(url, timeout=2)

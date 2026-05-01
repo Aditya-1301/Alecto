@@ -12,7 +12,7 @@ REM    xpu server --think           Server with thinking mode enabled
 REM    xpu monitor [args...]        Start server + monitoring dashboard
 REM
 REM  Extra flags forwarded to monitor:
-REM    --llm-mode local|local-then-gemini|deterministic
+REM    --backend llamacpp|none
 REM
 REM  GPU timeout (TDR) management:
 REM    Windows TDR has no per-process scope. This script approximates
