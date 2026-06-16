@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from importlib import resources
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ class Runbook:
         events = {str(e.get("event_type", "")).upper() for e in context.get("events", [])}
         command = str(context.get("command", "")).lower()
         exit_code = context.get("exit_code")
-        text = str(context.get("text", ""))
+        text = str(context.get("search_text", context.get("text", "")))
         backend_failure = str(context.get("backend_failure", "")).lower()
 
         if self.event_types and events.intersection({e.upper() for e in self.event_types}):
@@ -79,11 +80,22 @@ def _parse_runbook(path: Path) -> Runbook:
 
 def load_runbooks(runbooks_dir: str | Path = "runbooks") -> list[Runbook]:
     root = Path(runbooks_dir)
-    if not root.exists():
-        return []
-    paths = sorted(list(root.glob("*.md")) + list(root.glob("*.yaml")) + list(root.glob("*.yml")))
-    return [_parse_runbook(path) for path in paths if path.is_file()]
+    runbooks: list[Runbook] = []
+    local_names: set[str] = set()
+    if root.exists():
+        paths = sorted(list(root.glob("*.md")) + list(root.glob("*.yaml")) + list(root.glob("*.yml")))
+        local_names = {path.name for path in paths}
+        runbooks.extend(_parse_runbook(path) for path in paths if path.is_file())
+
+    package_root = resources.files("alecto_agent").joinpath("default_runbooks")
+    for resource in sorted(package_root.iterdir(), key=lambda item: item.name):
+        if resource.name.endswith((".md", ".yaml", ".yml")) and resource.name not in local_names:
+            with resources.as_file(resource) as path:
+                runbooks.append(_parse_runbook(path))
+
+    return runbooks
 
 
 def match_runbooks(runbooks: list[Runbook], context: dict[str, Any]) -> list[Runbook]:
     return [runbook for runbook in runbooks if runbook.matches(context)]
+

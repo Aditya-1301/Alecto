@@ -1,6 +1,6 @@
 ---
 name: Process crashed
-event_types: [PROCESS_CRASHED, PROCESS_EXITED]
+event_types: [PROCESS_CRASHED]
 exit_codes: [-9, 137]
 keywords: [killed, signal, segfault, access violation]
 ---

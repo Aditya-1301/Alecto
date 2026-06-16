@@ -9,9 +9,9 @@ import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-from src.log_analyzer import LogAnalyzer, LogSummary, SHORT_LOG_THRESHOLD
-from src.storage_monitor import StorageMonitor, StorageState
-from src.event_detector import EventDetector, Event, EventType, Severity
+from alecto_agent.log_analyzer import LogAnalyzer, LogSummary, SHORT_LOG_THRESHOLD
+from alecto_agent.storage_monitor import StorageMonitor, StorageState
+from alecto_agent.event_detector import EventDetector, Event, EventType, Severity
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -202,7 +202,7 @@ class TestStorageMonitor:
 class TestEventDetector:
     def _make_state(self, **overrides):
         """Build a minimal MonitorState-like object."""
-        from src.monitor import MonitorState
+        from alecto_agent.monitor import MonitorState
         defaults = dict(
             pid=1234, command="python train.py", start_time=time.monotonic() - 60,
             process_exited=False, exit_code=None, killed_by_signal=None,
@@ -310,7 +310,7 @@ class TestEventDetector:
 
 class TestParseLlmResponse:
     def test_parses_full_response(self):
-        from src.agent_core import _parse_llm_response
+        from alecto_agent.cli import _parse_llm_response
         raw = (
             "===REPORT===\n"
             "# Executive Summary\nProcess crashed.\n"
@@ -323,20 +323,20 @@ class TestParseLlmResponse:
         assert "CRITICAL" in notif
 
     def test_parses_report_only(self):
-        from src.agent_core import _parse_llm_response
+        from alecto_agent.cli import _parse_llm_response
         raw = "===REPORT===\n# Report body\n===END==="
         report, notif = _parse_llm_response(raw)
         assert "Report body" in report
         assert notif is None
 
     def test_handles_missing_delimiters(self):
-        from src.agent_core import _parse_llm_response
+        from alecto_agent.cli import _parse_llm_response
         report, notif = _parse_llm_response("Just some text without delimiters.")
         assert report is None
         assert notif is None
 
     def test_handles_no_end_delimiter(self):
-        from src.agent_core import _parse_llm_response
+        from alecto_agent.cli import _parse_llm_response
         raw = "===REPORT===\n# Report\n===NOTIFICATION===\nAlert text"
         report, notif = _parse_llm_response(raw)
         assert "Report" in report
@@ -349,12 +349,12 @@ class TestParseLlmResponse:
 
 class TestBuildMonitorModel:
     def test_returns_none_on_failure(self):
-        from src.agent_core import _build_monitor_model
+        from alecto_agent.cli import _build_monitor_model
         model = _build_monitor_model(backend="nonexistent_backend")
         assert model is None
 
     def test_returns_model_for_valid_backend(self):
-        from src.agent_core import _build_monitor_model
+        from alecto_agent.cli import _build_monitor_model
         model = _build_monitor_model(backend="llamacpp")
         assert model is not None
         assert hasattr(model, "generate_text")

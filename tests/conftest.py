@@ -1,9 +1,11 @@
-"""Shared pytest fixtures and configuration for XPU_Agents tests."""
+"""Shared pytest fixtures and configuration for Alecto tests."""
+
 import pathlib
+
 import pytest
 
 
-# ── Project root ───────────────────────────────────────────────────────────────
+# Project root
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -14,7 +16,7 @@ def pytest_configure(config):
     )
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
+# Helpers
 def skip_if_no_backend(backend: str = "llamacpp") -> None:
     """Skip the current test if the specified backend is unreachable."""
     import requests
@@ -32,7 +34,7 @@ def skip_if_no_backend(backend: str = "llamacpp") -> None:
         pytest.skip(f"{backend} backend not reachable at {url}")
 
 
-# ── Fixtures ───────────────────────────────────────────────────────────────────
+# Fixtures
 @pytest.fixture(scope="session")
 def project_root() -> pathlib.Path:
     return PROJECT_ROOT

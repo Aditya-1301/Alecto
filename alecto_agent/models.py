@@ -1,4 +1,4 @@
-"""Minimal llama.cpp model handle for XPU_Agents monitor.
+"""Minimal llama.cpp model handle for Alecto monitor.
 
 The monitor uses direct HTTP text generation only. There is no agent framework,
 tool calling, or cloud fallback in this module.
@@ -6,9 +6,7 @@ tool calling, or cloud fallback in this module.
 from __future__ import annotations
 
 import os
-import subprocess
 import time
-from pathlib import Path
 
 import requests
 
@@ -109,83 +107,10 @@ def check_backend_health(backend: str, model_id: str | None = None) -> tuple[boo
     except requests.exceptions.ConnectionError:
         return False, (
             "**llamacpp server is not running.**\n\n"
-            "Start it first:\n```\nxpu server\n```\n"
+            "Start it first:\n```\nalecto server\n```\n"
             "Wait for `listening` to appear (first start has SYCL JIT compilation - 1-3 min)."
         )
     except Exception as exc:
         return False, f"llamacpp health check failed: {exc}"
 
 
-def try_restart_llamacpp_server() -> tuple[bool, str]:
-    """Attempt to restart llama.cpp using env vars set by xpu.bat.
-
-    Returns (success, message). Blocks for up to about 3 minutes while polling.
-    Only works when launched via xpu.bat, because LLAMA_BIN and MODEL must be
-    present in the environment.
-    """
-    llama_bin = os.environ.get("LLAMA_BIN", "")
-    if not llama_bin:
-        return False, "LLAMA_BIN env var not set - cannot auto-restart"
-    exe = Path(llama_bin) / "llama-server.exe"
-
-    if not exe.exists():
-        return False, f"llama-server binary not found at {exe}"
-
-    model = os.environ.get("MODEL", "")
-    if not model or not Path(model).exists():
-        return False, "MODEL env var not set or file not found"
-
-    base = _normalize_llamacpp_base()
-    if not (base.startswith("http://127.0.0.1:") or base.startswith("http://localhost:")):
-        return False, "LLAMA_CPP_BASE points to a remote server; auto-restart is unavailable"
-
-    reasoning_env = os.environ.get("REASONING", "--reasoning-format none")
-    reasoning_args = reasoning_env.split() if reasoning_env.strip() else []
-    server_log = os.environ.get("SERVER_LOG", "")
-
-    host = "0.0.0.0"
-    port = "8080"
-    port = base.rsplit(":", 1)[-1].split("/", 1)[0]
-
-    cmd = [
-        str(exe), "-m", model,
-        "-ngl", "99", "-c", "65536", "-np", "1",
-        "--flash-attn", "on", "--no-warmup",
-        "--no-cache-prompt", "--cache-reuse", "0",
-        "-ctk", "q8_0", "-ctv", "q8_0",
-        "--mmap", "-sm", "none", "-mg", "0",
-        "--host", host, "--port", port,
-        "--jinja",
-    ] + reasoning_args + ["--timeout", "120"]
-
-    subprocess.run(
-        ["taskkill", "/F", "/IM", "llama-server.exe"],
-        capture_output=True,
-    )
-    time.sleep(1)
-
-    try:
-        extra: dict = {}
-        log_handle = None
-        if server_log:
-            Path(server_log).parent.mkdir(parents=True, exist_ok=True)
-            log_handle = open(server_log, "ab")  # noqa: SIM115
-            extra = {"stdout": log_handle, "stderr": log_handle}
-        else:
-            extra = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-
-        subprocess.Popen(cmd, **extra, creationflags=subprocess.CREATE_NO_WINDOW)
-    except Exception as exc:
-        return False, f"Failed to start server process: {exc}"
-
-    health_url = _normalize_llamacpp_base() + "/health"
-    for _ in range(90):
-        time.sleep(2)
-        try:
-            r = requests.get(health_url, timeout=3)
-            if r.status_code == 200:
-                return True, "Server restarted successfully."
-        except Exception:
-            pass
-
-    return False, "Server did not become ready within 3 minutes."

@@ -16,6 +16,13 @@ models/
 *.gguf.*
 *.safetensors
 
+# Local config and runtime files
+.alecto.toml
+.tdr_heartbeat
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
 # Agent sandbox (runtime files)
 sandbox/
 deprecated/

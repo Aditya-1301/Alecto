@@ -1,4 +1,4 @@
-"""Unit tests for src.models (LlamaCppHandle)."""
+"""Unit tests for alecto_agent.models (LlamaCppHandle)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from src.models import (
+from alecto_agent.models import (
     DEFAULT_LLAMA_CPP_BASE,
     LLAMA_CPP_BASE,
     LlamaCppHandle,
@@ -30,7 +30,7 @@ class TestLlamaCppHandle:
         }
         fake_resp.raise_for_status.return_value = None
 
-        with patch("src.models.requests.post", return_value=fake_resp) as mock_post:
+        with patch("alecto_agent.models.requests.post", return_value=fake_resp) as mock_post:
             result = handle.generate_text("sys prompt", "user msg")
 
         assert result == "hello world"
@@ -45,10 +45,10 @@ class TestLlamaCppHandle:
         fake_resp.raise_for_status.return_value = None
 
         with patch(
-            "src.models.requests.post",
+            "alecto_agent.models.requests.post",
             side_effect=[requests.exceptions.ConnectionError("down"), fake_resp],
         ):
-            with patch("src.models.time.sleep"):
+            with patch("alecto_agent.models.time.sleep"):
                 result = handle.generate_text("sys", "msg")
         assert result == "ok"
 
@@ -67,7 +67,7 @@ class TestBaseUrl:
 
 class TestGetModel:
     def test_llamacpp_returns_handle(self):
-        with patch("src.models.requests.get") as mock_get:
+        with patch("alecto_agent.models.requests.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = {"data": [{"id": "qwen3"}]}
@@ -88,7 +88,7 @@ class TestGetModel:
 
 class TestCheckBackendHealth:
     def test_llamacpp_healthy(self):
-        with patch("src.models.requests.get") as mock_get:
+        with patch("alecto_agent.models.requests.get") as mock_get:
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_get.return_value = mock_resp
@@ -97,7 +97,7 @@ class TestCheckBackendHealth:
 
     def test_llamacpp_down(self):
         with patch(
-            "src.models.requests.get",
+            "alecto_agent.models.requests.get",
             side_effect=requests.exceptions.ConnectionError("refused"),
         ):
             ok, _ = check_backend_health("llamacpp")

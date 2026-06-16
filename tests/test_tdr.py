@@ -25,10 +25,15 @@ TDR_HEARTBEAT = PROJECT_ROOT / ".tdr_heartbeat"
 TDR_WATCHER_PS1 = PROJECT_ROOT / "scripts" / "tdr_watcher.ps1"
 
 STALE_TIMEOUT_S = 60  # must match tdr_watcher.ps1
+ORIGINAL_HEARTBEAT_TEXT = (
+    TDR_HEARTBEAT.read_text(encoding="utf-8", errors="replace")
+    if TDR_HEARTBEAT.exists()
+    else None
+)
 
 
 def _is_admin() -> bool:
-    if os.environ.get("XPUAGENTS_TEST_AS_ADMIN", "").lower() in ("1", "true", "yes"):
+    if os.environ.get("ALECTO_TEST_AS_ADMIN", "").lower() in ("1", "true", "yes"):
         return True
     try:
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
@@ -37,8 +42,11 @@ def _is_admin() -> bool:
 
 
 def _cleanup_signals():
-    for f in (TDR_SET, TDR_DONE, TDR_HEARTBEAT):
+    for f in (TDR_SET, TDR_DONE):
         f.unlink(missing_ok=True)
+    TDR_HEARTBEAT.unlink(missing_ok=True)
+    if ORIGINAL_HEARTBEAT_TEXT is not None:
+        TDR_HEARTBEAT.write_text(ORIGINAL_HEARTBEAT_TEXT, encoding="utf-8")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -53,7 +61,7 @@ class TestHeartbeatFile:
         _cleanup_signals()
 
     def test_heartbeat_created_is_fresh(self):
-        """Simulate the xpu.bat heartbeat loop: create the file and verify it's fresh."""
+        """Simulate the launcher heartbeat loop: create the file and verify it's fresh."""
         TDR_HEARTBEAT.write_text("heartbeat", encoding="utf-8")
         age = (TDR_HEARTBEAT.stat().st_mtime)
         now = time.time()
@@ -109,11 +117,11 @@ class TestSignalProtocol:
         assert TDR_HEARTBEAT.exists()
 
     def test_signal_cleanup_on_new_session(self):
-        """Each new xpu.bat run should delete stale signals from the previous session."""
+        """Each new launcher run should delete stale signals from the previous session."""
         TDR_SET.write_text("stale")
         TDR_DONE.write_text("stale")
         TDR_HEARTBEAT.write_text("stale")
-        # Simulate the xpu.bat cleanup block
+        # Simulate the launcher cleanup block
         for f in (TDR_SET, TDR_DONE, TDR_HEARTBEAT):
             if f.exists():
                 f.unlink()
@@ -184,38 +192,23 @@ class TestTdrWatcherScript:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# xpu.bat TDR configuration constants
+# Local batch wrapper
 # ─────────────────────────────────────────────────────────────────────────────
 
-class TestXpuBatTdrConfig:
-    XPU_BAT = PROJECT_ROOT / "xpu.bat"
+class TestAlectoBatWrapper:
+    ALECTO_BAT = PROJECT_ROOT / "alecto.bat"
 
     def _bat_content(self) -> str:
-        return self.XPU_BAT.read_text(encoding="utf-8", errors="replace")
+        return self.ALECTO_BAT.read_text(encoding="utf-8", errors="replace")
 
-    def test_xpu_bat_exists(self):
-        assert self.XPU_BAT.exists()
+    def test_alecto_bat_exists(self):
+        assert self.ALECTO_BAT.exists()
 
-    def test_tdr_raised_to_60(self):
+    def test_wrapper_delegates_to_alecto_console_script(self):
         content = self._bat_content()
-        assert "TdrDelay" in content or "60" in content
+        assert "uv run" in content
+        assert "alecto %*" in content
 
-    def test_heartbeat_file_referenced(self):
+    def test_wrapper_uses_current_project_directory(self):
         content = self._bat_content()
-        assert "tdr_heartbeat" in content.lower()
-
-    def test_context_window_is_64k(self):
-        content = self._bat_content()
-        assert "-c 65536" in content, "Server context (-c) should be 65536"
-
-    def test_preflight_model_check_present(self):
-        content = self._bat_content()
-        assert "not exist" in content and "MODEL" in content, (
-            "xpu.bat should check that the model file exists before starting"
-        )
-
-    def test_preflight_binary_check_present(self):
-        content = self._bat_content()
-        assert "llama-server.exe" in content
-        # Preflight block should verify binary exists
-        assert "not exist" in content and "LLAMA_BIN" in content
+        assert "%~dp0" in content

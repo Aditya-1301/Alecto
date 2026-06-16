@@ -20,14 +20,14 @@ from typing import IO
 
 import psutil
 
-from src.event_detector import Event, EventDetector, Severity
-from src.log_analyzer import LogAnalyzer, LogSummary
-from src.storage_monitor import StorageMonitor, StorageState
+from alecto_agent.event_detector import Event, EventDetector, Severity
+from alecto_agent.log_analyzer import LogAnalyzer, LogSummary
+from alecto_agent.storage_monitor import StorageMonitor, StorageState
 
 log = logging.getLogger(__name__)
 
 
-# ── MonitorState ──────────────────────────────────────────────────────────────
+# â”€â”€ MonitorState â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @dataclass
 class MonitorState:
@@ -59,7 +59,7 @@ class MonitorState:
     stderr_delta: str = ""
 
 
-# ── Background reader for non-blocking stdout/stderr capture ──────────────────
+# â”€â”€ Background reader for non-blocking stdout/stderr capture â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class _StreamReader:
     """Read a subprocess stream in a background thread, accumulating lines."""
@@ -91,19 +91,19 @@ class _StreamReader:
             return list(self._lines)
 
 
-# ── ProcessMonitor ────────────────────────────────────────────────────────────
+# â”€â”€ ProcessMonitor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class ProcessMonitor:
     """Long-running process monitor.
 
     Two modes of operation:
 
-    **Launch mode** — start a command and monitor it::
+    **Launch mode** â€” start a command and monitor it::
 
         pm = ProcessMonitor.launch(["python", "train.py"], ...)
         pm.run()
 
-    **Attach mode** — monitor an already-running PID::
+    **Attach mode** â€” monitor an already-running PID::
 
         pm = ProcessMonitor.attach(pid=1234, ...)
         pm.run()
@@ -168,7 +168,7 @@ class ProcessMonitor:
             except psutil.NoSuchProcess:
                 log.warning("PID %d does not exist", self._pid)
 
-    # ── Constructors ──────────────────────────────────────────────────────
+    # â”€â”€ Constructors â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @classmethod
     def launch(cls, command: list[str], **kwargs) -> "ProcessMonitor":
@@ -204,7 +204,7 @@ class ProcessMonitor:
 
                     # Avoid attaching to this monitor CLI process when the
                     # user passes e.g. --name training_sim.py.
-                    if "src.agent_core" in cmdline and " monitor" in cmdline:
+                    if "alecto_agent.cli" in cmdline and " monitor" in cmdline:
                         continue
 
                     if target in pname or target in cmdline:
@@ -224,7 +224,7 @@ class ProcessMonitor:
 
         return cls(pid=pid, command_str=cmd_str, **kwargs)
 
-    # ── Main loop ─────────────────────────────────────────────────────────
+    # â”€â”€ Main loop â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def run(self) -> None:
         """Block and poll until the monitored process exits (or Ctrl-C)."""
@@ -257,7 +257,7 @@ class ProcessMonitor:
     def stop(self) -> None:
         self._running = False
 
-    # ── Polling ───────────────────────────────────────────────────────────
+    # â”€â”€ Polling â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _poll(self) -> MonitorState:
         now = time.monotonic()
@@ -318,7 +318,7 @@ class ProcessMonitor:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
-        # Network connections — API differs across psutil versions.
+        # Network connections â€” API differs across psutil versions.
         try:
             # psutil >= 5.9.4 has per-process net_connections()
             if hasattr(self._psutil_proc, "net_connections"):
@@ -392,3 +392,4 @@ class ProcessMonitor:
         merged.exit_code = b.exit_code if b.exit_code is not None else a.exit_code
 
         return merged
+

@@ -57,7 +57,7 @@ class StorageMonitor:
         states = self.poll()
         return max(states, key=lambda s: s.usage_pct)
 
-    # ── Internals ─────────────────────────────────────────────────────────
+    # â”€â”€ Internals â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _poll_path(self, path: str, now: float) -> StorageState:
         import shutil
@@ -98,7 +98,7 @@ class StorageMonitor:
             time_to_full_s=time_to_full,
         )
 
-    # ── Convenience ───────────────────────────────────────────────────────
+    # â”€â”€ Convenience â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def get_largest_files(self, path: str, top_n: int = 10) -> list[tuple[str, int]]:
         """Walk *path* and return the top-N largest files as (filepath, size) pairs."""
@@ -115,3 +115,4 @@ class StorageMonitor:
             pass
         files.sort(key=lambda x: x[1], reverse=True)
         return files[:top_n]
+

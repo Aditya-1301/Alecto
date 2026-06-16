@@ -1,7 +1,7 @@
 [project]
-name = "xpu-agents"
+name = "alecto-agent"
 version = "0.1.0"
-description = "Local process monitoring, observability, and telemetry CLI for long-running jobs"
+description = "Local-first monitoring, RCA, and llama.cpp setup CLI for long-running jobs"
 requires-python = ">=3.11"
 dependencies = [
     "psutil>=5.9.0",
@@ -11,7 +11,10 @@ dependencies = [
 ]
 
 [project.scripts]
-xpu-monitor = "src.agent_core:main"
+alecto = "alecto_agent.cli:main"
+
+[tool.setuptools.package-data]
+alecto_agent = ["default_runbooks/*.md"]
 
 [project.optional-dependencies]
 dev = [
@@ -19,9 +22,17 @@ dev = [
     "pytest-timeout>=2.3",
 ]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["alecto_agent*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
     "integration: requires live llama.cpp backend (skipped by default)",
 ]
 addopts = "-v --tb=short"
+

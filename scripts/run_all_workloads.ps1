@@ -2,7 +2,7 @@ param(
     [ValidateSet("llamacpp", "none")]
     [string]$Backend = "llamacpp",
 
-    [string]$NtfyTopic = "xpu-monitor",
+    [string]$NtfyTopic = "alecto-monitor",
 
     [string]$NtfyServer = "https://ntfy.sh",
 
@@ -62,7 +62,7 @@ if ($Backend -eq "llamacpp" -and -not (Test-LlamaCppHealth)) {
         $effectiveBackend = "none"
     }
     else {
-        throw "llama.cpp backend is not healthy at http://127.0.0.1:8080/health. Start it with .\xpu.bat server, or rerun with -AllowNoLocal."
+        throw "llama.cpp backend is not healthy at http://127.0.0.1:8080/health. Start it with .\alecto.bat server, or rerun with -AllowNoLocal."
     }
 }
 
@@ -97,7 +97,7 @@ for ($idx = 0; $idx -lt $workloads.Count; $idx++) {
     }
 
     $args = @(
-        "run", "python", "-m", "src.agent_core", "monitor",
+        "run", "alecto", "monitor",
         "--backend", $effectiveBackend,
         "--ntfy-topic", $NtfyTopic,
         "--ntfy-server", $NtfyServer,
@@ -132,3 +132,5 @@ Remove-Item Env:XPU_WORKLOAD_SCALE -ErrorAction SilentlyContinue
 Remove-Item Env:DISK_FILL_MB -ErrorAction SilentlyContinue
 
 Write-Host "`nAll workload runs completed." -ForegroundColor Green
+
+

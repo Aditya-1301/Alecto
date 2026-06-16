@@ -95,3 +95,4 @@ def load_evidence(path: str | Path) -> list[EvidenceRecord]:
         if line.strip():
             records.append(EvidenceRecord.from_dict(json.loads(line)))
     return records
+

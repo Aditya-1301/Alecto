@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from src.benchmark import BenchmarkClient, BenchmarkMeasurement, render_benchmark_summary, run_benchmark
+from alecto_agent.benchmark import BenchmarkClient, BenchmarkMeasurement, render_benchmark_summary, run_benchmark
 
 
 class _Resp:
@@ -49,7 +49,7 @@ def test_benchmark_client_handles_server_error(monkeypatch):
 
 
 def test_run_benchmark_writes_jsonl_and_summary(monkeypatch, tmp_path):
-    monkeypatch.setattr("src.benchmark._discover_llama_server_rss", lambda: 123)
+    monkeypatch.setattr("alecto_agent.benchmark._discover_llama_server_rss", lambda: 123)
     monkeypatch.setattr("requests.get", lambda *a, **k: _Resp(200, {"data": [{"id": "model"}]}))
     monkeypatch.setattr(
         "requests.post",

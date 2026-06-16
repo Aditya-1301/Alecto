@@ -1,39 +1,30 @@
-# Plan (Current): Monitor-Only XPU_Agents
+# Plan (Current): Alecto Productization
 
-## Objective
+Keep Alecto local-first and Windows-first for the first packaged release.
 
-Keep XPU_Agents focused on local process monitoring, event detection, reporting, and notification delivery with deterministic fallback reliability.
+## Implemented Surface
 
-## Scope
+- Distribution name: `alecto-agent`
+- Console command: `alecto`
+- Internal package: `alecto_agent`
+- Project-local config: `.alecto.toml`
+- Product commands: `init`, `doctor`, `server`, `monitor`, `bench`
+- Model discovery: `./models/**/*.gguf` only
+- llama.cpp strategy: use an existing `llama-server` binary from PATH, config, or explicit CLI path
 
-In scope: attach or launch monitoring from CLI; classify runtime events from process, logs, and storage; generate reports and notifications; use local `llamacpp` mode or deterministic-only mode.
+## GPU Profiles
 
-Out of scope: chat UI flows, web UI flows, Gemini/cloud fallback, and Ollama runtime backend support.
+- `intel-sycl`: locally validated profile with SYCL/Level Zero environment defaults
+- `nvidia-cuda`: experimental detection/config profile via `nvidia-smi`
+- `amd-rocm`: experimental detection/config profile via `rocm-smi` or `rocminfo`
+- `cpu`: fallback profile when no GPU probe is found
 
-## Status Snapshot
+NVIDIA and AMD support means generated configuration, not validated hardware support.
 
-Completed: monitor-only CLI path, fallback chain, audit trail, event coalescing, optional dashboard, launcher monitor/server/help behavior, and documentation sync (README, control_flow, requirements.txt).
-
-In progress: full monitor-focused test sweep and follow-up fixes where required.
-
-## Execution Steps
-
-1. Keep runtime behavior monitor-only.
-
-2. Keep unsupported backends explicitly documented as unsupported.
-
-3. Keep launcher help text and examples aligned with actual CLI arguments.
-
-4. Keep runtime-facing docs synchronized (`README.md`, `ARCHITECTURE.md`, `control_flow.md`, `CHALLENGES.md`, `plan.md`, `new_plan.md`).
-
-5. Run deterministic smoke validation after documentation edits.
-
-6. Run monitor-focused tests and resolve regressions.
-
-## Validation Command
+## Verification
 
 ```powershell
-uv run python -m src.agent_core monitor --backend none --ntfy-server http://127.0.0.1:9 --reports-dir reports/smoke --interval 0.5 --no-dashboard --launch python tests/workloads/clean_success.py
+uv run pytest tests/ -m "not integration" -q
+uv run python -m alecto_agent.cli doctor
+uv run python -m alecto_agent.cli server --dry-run
 ```
-
-Expected behavior: monitor exits cleanly; a markdown report is produced under `reports/smoke/`; ntfy test endpoint failure does not crash the monitor.

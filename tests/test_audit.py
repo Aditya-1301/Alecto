@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from src.audit import AuditWriter, AuditRecord, EventCoalescer, _state_to_dict, _hash_state, _events_to_dicts
-from src.event_detector import Event, EventType, Severity
-from src.monitor import MonitorState
+from alecto_agent.audit import AuditWriter, AuditRecord, EventCoalescer, _state_to_dict, _hash_state, _events_to_dicts
+from alecto_agent.event_detector import Event, EventType, Severity
+from alecto_agent.monitor import MonitorState
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
