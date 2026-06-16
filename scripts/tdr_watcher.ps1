@@ -15,7 +15,7 @@
 #   - Absolute cap: 6 hours maximum session, then force-restore.
 
 param(
-    [string]$ProjectRoot = "d:\XPU_Agents"
+    [string]$ProjectRoot = (Resolve-Path ".").Path
 )
 
 $regPath         = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers"

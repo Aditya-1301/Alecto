@@ -1,4 +1,4 @@
-"""Unit tests for monitor-focused src.agent_core."""
+"""Unit tests for the Alecto CLI."""
 
 from __future__ import annotations
 
@@ -8,18 +8,18 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import src.agent_core as agent_core
-from src.event_detector import Event, EventType, Severity
-from src.log_analyzer import LogSummary
-from src.monitor import MonitorState
+import alecto_agent.cli as cli
+from alecto_agent.event_detector import Event, EventType, Severity
+from alecto_agent.log_analyzer import LogSummary
+from alecto_agent.monitor import MonitorState
 
 
 class TestSanitizeProcessName:
     def test_python_script_name_used(self):
-        assert agent_core._sanitize_process_name("python train_model.py") == "train_model"
+        assert cli._sanitize_process_name("python train_model.py") == "train_model"
 
     def test_empty_command_defaults_unknown(self):
-        assert agent_core._sanitize_process_name("") == "unknown"
+        assert cli._sanitize_process_name("") == "unknown"
 
 
 class TestFallbackNotification:
@@ -30,9 +30,9 @@ class TestFallbackNotification:
             resp.raise_for_status.return_value = None
             mock_post.return_value = resp
 
-            msg, status = agent_core._send_ntfy_fallback(
+            msg, status = cli._send_ntfy_fallback(
                 server="https://ntfy.sh",
-                topic="xpu-monitor",
+                topic="alecto-monitor",
                 title="Done",
                 message="completed",
                 priority=3,
@@ -46,9 +46,9 @@ class TestFallbackNotification:
         import requests
 
         with patch("requests.post", side_effect=requests.RequestException("boom")):
-            msg, status = agent_core._send_ntfy_fallback(
+            msg, status = cli._send_ntfy_fallback(
                 server="https://ntfy.sh",
-                topic="xpu-monitor",
+                topic="alecto-monitor",
                 title="Fail",
                 message="error",
                 priority=5,
@@ -61,7 +61,7 @@ class TestFallbackNotification:
 
 class TestFallbackReport:
     def test_write_report_fallback_creates_file(self, tmp_path):
-        out = agent_core._write_report_fallback(
+        out = cli._write_report_fallback(
             reports_dir=str(tmp_path),
             process_name="python train.py",
             status="SUCCESS",
@@ -132,7 +132,7 @@ class _FakeEvent:
 
 class _FakeStorage:
     def __init__(self):
-        self.path = "D:/XPU_Agents"
+        self.path = "D:/Alecto"
         self.usage_pct = 73.4
         self.free_bytes = 12_000_000_000
         self.write_rate_bytes_s = 1024.0
@@ -140,7 +140,7 @@ class _FakeStorage:
 
 class TestMonitorObservationBuilder:
     def test_build_monitor_observation_includes_structured_json_and_logs(self):
-        text = agent_core._build_monitor_observation(
+        text = cli._build_monitor_observation(
             state=_FakeState(),
             filtered_events=[_FakeEvent()],
             log_summary=_FakeLogSummary(),
@@ -154,67 +154,102 @@ class TestMonitorObservationBuilder:
 
 
 class TestParseArgs:
+    def test_top_level_help_lists_product_commands(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["alecto", "--help"])
+
+        with pytest.raises(SystemExit) as exc:
+            cli._parse_args()
+
+        assert exc.value.code == 0
+        output = capsys.readouterr().out
+        assert "init" in output
+        assert "doctor" in output
+        assert "server" in output
+        assert "monitor" in output
+
     def test_parse_launch(self, monkeypatch):
         monkeypatch.setattr(
             "sys.argv",
-            ["agent_core.py", "--launch", "python", "script.py", "--interval", "2"],
+            ["alecto", "--launch", "python", "script.py", "--interval", "2"],
         )
-        args = agent_core._parse_args()
+        args = cli._parse_args()
         assert args.launch == ["python", "script.py"]
         assert args.interval == 2
 
     def test_parse_pid(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["agent_core.py", "--pid", "123"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "--pid", "123"])
+        args = cli._parse_args()
         assert args.pid == 123
 
     def test_legacy_monitor_prefix_supported(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["agent_core.py", "monitor", "--pid", "42"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "monitor", "--pid", "42"])
+        args = cli._parse_args()
         assert args.pid == 42
 
     def test_backend_none_supported(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["agent_core.py", "--pid", "42", "--backend", "none"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "--pid", "42", "--backend", "none"])
+        args = cli._parse_args()
         assert args.backend == "none"
 
+    def test_parse_monitor_command(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["alecto", "monitor", "--pid", "42"])
+        args = cli._parse_args()
+        assert args.mode == "monitor"
+        assert args.pid == 42
+
     def test_parse_run_subcommand(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["xpu-monitor", "run", "python", "script.py", "--flag"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "run", "python", "script.py", "--flag"])
+        args = cli._parse_args()
         assert args.launch == ["python", "script.py", "--flag"]
 
     def test_parse_separator_command_with_monitor_options(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["xpu-monitor", "--backend", "none", "--", "python", "-m", "pytest", "-q"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "--backend", "none", "--", "python", "-m", "pytest", "-q"])
+        args = cli._parse_args()
         assert args.backend == "none"
         assert args.launch == ["python", "-m", "pytest", "-q"]
 
     def test_parse_benchmark(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["xpu-monitor", "bench", "--profile", "sycl-q8kv", "--runs", "1"])
-        args = agent_core._parse_args()
+        monkeypatch.setattr("sys.argv", ["alecto", "bench", "--profile", "sycl-q8kv", "--runs", "1"])
+        args = cli._parse_args()
         assert args.mode == "bench"
         assert args.profile == "sycl-q8kv"
         assert args.runs == 1
 
+    def test_parse_product_commands(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["alecto", "init", "--model-path", "models/m.gguf"])
+        args = cli._parse_args()
+        assert args.mode == "init"
+        assert args.model_path == "models/m.gguf"
+
+        monkeypatch.setattr("sys.argv", ["alecto", "doctor"])
+        args = cli._parse_args()
+        assert args.mode == "doctor"
+
+        monkeypatch.setattr("sys.argv", ["alecto", "server", "--dry-run", "--gpu-profile", "cpu"])
+        args = cli._parse_args()
+        assert args.mode == "server"
+        assert args.dry_run is True
+        assert args.gpu_profile == "cpu"
+
 
 class TestBuildMonitorModel:
     def test_build_monitor_model_returns_model(self):
-        with patch("src.models.get_model") as mock_get_model:
+        with patch("alecto_agent.models.get_model") as mock_get_model:
             mock_get_model.return_value = MagicMock()
-            model = agent_core.build_monitor_model(
+            model = cli.build_monitor_model(
                 backend="llamacpp",
             )
         assert model is not None
 
     def test_build_monitor_model_returns_none_on_failure(self):
-        with patch("src.models.get_model", side_effect=RuntimeError("no server")):
-            model = agent_core.build_monitor_model(
+        with patch("alecto_agent.models.get_model", side_effect=RuntimeError("no server")):
+            model = cli.build_monitor_model(
                 backend="llamacpp",
             )
         assert model is None
 
     def test_build_monitor_model_returns_none_when_disabled(self):
-        model = agent_core.build_monitor_model(backend="none")
+        model = cli.build_monitor_model(backend="none")
         assert model is None
 
 
@@ -222,7 +257,7 @@ class TestGenerateReportText:
     def test_generate_report_text_calls_model(self):
         mock_model = MagicMock()
         mock_model.generate_text.return_value = "## Executive Summary\nTest report"
-        result = agent_core._generate_report_text(mock_model, "test observation")
+        result = cli._generate_report_text(mock_model, "test observation")
         assert "Executive Summary" in result
         mock_model.generate_text.assert_called_once()
 
@@ -230,38 +265,61 @@ class TestGenerateReportText:
         mock_model = MagicMock()
         mock_model.generate_text.side_effect = RuntimeError("down")
         with pytest.raises(RuntimeError):
-            agent_core._generate_report_text(mock_model, "test observation")
+            cli._generate_report_text(mock_model, "test observation")
 
     def test_generate_rca_report_text_calls_model(self):
         mock_model = MagicMock()
         mock_model.generate_text.return_value = "===REPORT===\n## Summary\nx\n===END==="
-        result = agent_core._generate_rca_report_text(mock_model, "test observation")
+        result = cli._generate_rca_report_text(mock_model, "test observation")
         assert "Summary" in result
         mock_model.generate_text.assert_called_once()
+
+
+class TestServerCommand:
+    def test_run_server_reports_missing_llama_server_without_traceback(self, tmp_path):
+        model = tmp_path / "models" / "m.gguf"
+        model.parent.mkdir()
+        model.write_text("model", encoding="utf-8")
+
+        args = Namespace(
+            llama_server="definitely-missing-llama-server",
+            base_url=None,
+            gpu_profile="cpu",
+            model=str(model),
+            dry_run=False,
+        )
+
+        with pytest.raises(SystemExit) as exc:
+            cli._run_server(args)
+
+        message = str(exc.value)
+        assert "llama-server executable not found" in message
+        assert "definitely-missing-llama-server" in message
+        assert "--llama-server <path-to-llama-server.exe>" in message
 
 
 class TestParseLlmOutput:
     def test_parses_both_sections(self):
         text = "===REPORT===\n# Report\nContent\n===NOTIFICATION===\nBrief msg\n===END==="
-        report, notif = agent_core._parse_llm_output(text)
+        report, notif = cli._parse_llm_output(text)
         assert "# Report" in report
         assert notif == "Brief msg"
 
     def test_missing_report_returns_none(self):
-        report, notif = agent_core._parse_llm_output("just some text")
+        report, notif = cli._parse_llm_output("just some text")
         assert report is None
         assert notif is None
 
     def test_missing_notification_returns_none_for_notif(self):
         text = "===REPORT===\n# Report\nContent\n===END==="
-        report, notif = agent_core._parse_llm_output(text)
+        report, notif = cli._parse_llm_output(text)
         assert report is not None
         assert notif is None
 
     def test_notification_truncated_to_300(self):
         long_brief = "word " * 100  # 500 chars
         text = f"===REPORT===\nReport\n===NOTIFICATION===\n{long_brief}\n===END==="
-        _, notif = agent_core._parse_llm_output(text)
+        _, notif = cli._parse_llm_output(text)
         assert len(notif) <= 300
         assert notif.endswith("...")  # word-boundary truncation appends ellipsis
 
@@ -276,8 +334,29 @@ class TestRcaLlmPath:
             "## Next Actions\n- x\n"
             "## Raw Evidence References\n- ev_123\n"
         )
-        assert agent_core._llm_rca_report_is_valid(report, ["ev_123"])
-        assert not agent_core._llm_rca_report_is_valid(report.replace("ev_123", "ev_missing"), ["ev_123"])
+        assert cli._llm_rca_report_is_valid(report, ["ev_123"])
+        assert not cli._llm_rca_report_is_valid(report.replace("ev_123", "ev_missing"), ["ev_123"])
+
+    def test_normalizes_evidence_grounded_loose_llm_rca(self):
+        report = (
+            "===REPORT===\n"
+            "The process exited with code 1.\n"
+            "Likely root cause: failing workload command.\n"
+            "Supporting evidence includes ev_123 and ev_456.\n"
+            "Rejected alternatives: backend outage was not observed.\n"
+            "Next actions: inspect the failing command output.\n"
+            "Raw evidence references: ev_123, ev_456.\n"
+            "===END==="
+        )
+        body, _ = cli._parse_llm_output(report)
+
+        normalized = cli._normalize_llm_rca_report(body, ["ev_123", "ev_456"])
+
+        assert normalized is not None
+        assert "## Summary" in normalized
+        assert "## Likely Root Cause" in normalized
+        assert "ev_123" in normalized
+        assert cli._llm_rca_report_is_valid(normalized, ["ev_123", "ev_456"])
 
     def test_monitor_uses_llm_when_backend_is_healthy(self, monkeypatch, tmp_path):
         class FakeModel:
@@ -326,10 +405,10 @@ class TestRcaLlmPath:
                     None,
                 )
 
-        monkeypatch.setattr(agent_core, "_build_monitor_model", lambda backend=None: fake_model)
-        monkeypatch.setattr("src.models.check_backend_health", lambda backend: (True, "ok"))
-        monkeypatch.setattr("src.monitor.ProcessMonitor", FakeProcessMonitor)
-        monkeypatch.setattr(agent_core, "_send_ntfy_fallback", lambda **kwargs: ("sent", 200))
+        monkeypatch.setattr(cli, "_build_monitor_model", lambda backend=None: fake_model)
+        monkeypatch.setattr("alecto_agent.models.check_backend_health", lambda backend: (True, "ok"))
+        monkeypatch.setattr("alecto_agent.monitor.ProcessMonitor", FakeProcessMonitor)
+        monkeypatch.setattr(cli, "_send_ntfy_fallback", lambda **kwargs: ("sent", 200))
 
         args = Namespace(
             backend="llamacpp",
@@ -352,10 +431,10 @@ class TestRcaLlmPath:
             no_dashboard=True,
             model=None,
             ntfy_server="http://127.0.0.1:9",
-            ntfy_topic="xpu-monitor",
+            ntfy_topic="alecto-monitor",
         )
 
-        agent_core._run_monitor(args)
+        cli._run_monitor(args)
 
         assert fake_model.calls
         report = (tmp_path / "reports" / "llm_run" / "rca_report.md").read_text(encoding="utf-8")
@@ -365,9 +444,11 @@ class TestRcaLlmPath:
 class TestExtractExecutiveSummary:
     def test_extracts_first_sentence(self):
         report = "# Report\n## Executive Summary\nProcess crashed with OOM. More details follow.\n## Details"
-        result = agent_core._extract_executive_summary(report)
+        result = cli._extract_executive_summary(report)
         assert result == "Process crashed with OOM."
 
     def test_returns_none_if_no_summary(self):
-        result = agent_core._extract_executive_summary("# Report\nNo summary here")
+        result = cli._extract_executive_summary("# Report\nNo summary here")
         assert result is None
+
+

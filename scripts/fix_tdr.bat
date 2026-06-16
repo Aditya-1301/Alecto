@@ -58,7 +58,7 @@ echo.
 echo  *** YOU MUST REBOOT for the change to take effect. ***
 echo.
 echo  After rebooting, llama-server will no longer crash on the
-echo  first long inference step.  The xpu.bat session-scope TDR
+echo  first long inference step.  The Alecto server workflow
 echo  watcher will also be skipped (no more UAC prompts on start).
 echo.
 pause

@@ -1,8 +1,10 @@
-"""XPU_Agents monitor entrypoint.
+"""Alecto monitor and local llama.cpp product CLI.
 
 Usage:
-    python -m src.agent_core monitor --launch python train.py
-    python -m src.agent_core --pid 1234 --log output.log
+    alecto init
+    alecto doctor
+    alecto server --dry-run
+    alecto monitor --launch python train.py
 """
 from __future__ import annotations
 
@@ -196,7 +198,7 @@ def _build_monitor_model(backend: str | None = None):
     if backend_norm in {"none", "deterministic", "off"}:
         return None
     try:
-        from src.models import get_model
+        from alecto_agent.models import get_model
 
         return get_model(backend=backend or "llamacpp")
     except Exception as exc:
@@ -265,7 +267,7 @@ def _extract_executive_summary(report: str) -> str | None:
 
 def _generate_report_text(model, observation: str) -> str:
     """Call the LLM to generate a report from an observation string."""
-    from src.prompts import MONITOR_SYSTEM_PROMPT
+    from alecto_agent.prompts import MONITOR_SYSTEM_PROMPT
 
     return model.generate_text(
         system_prompt=MONITOR_SYSTEM_PROMPT,
@@ -275,7 +277,7 @@ def _generate_report_text(model, observation: str) -> str:
 
 def _generate_rca_report_text(model, observation: str) -> str:
     """Call the LLM to generate an evidence-backed RCA report."""
-    from src.prompts import RCA_SYSTEM_PROMPT
+    from alecto_agent.prompts import RCA_SYSTEM_PROMPT
 
     return model.generate_text(
         system_prompt=RCA_SYSTEM_PROMPT,
@@ -349,6 +351,68 @@ def _llm_rca_report_is_valid(report: str | None, evidence_ids: list[str]) -> boo
     return any(evidence_id in report for evidence_id in evidence_ids)
 
 
+def _normalize_llm_rca_report(report: str | None, evidence_ids: list[str]) -> str | None:
+    """Return a valid RCA report from evidence-grounded but loosely formatted LLM text."""
+    if not report:
+        return None
+    report = report.strip()
+    if _llm_rca_report_is_valid(report, evidence_ids):
+        return report
+
+    cited_ids = [evidence_id for evidence_id in evidence_ids if evidence_id in report]
+    if not cited_ids:
+        return None
+
+    lower = report.lower()
+    if not all(token in lower for token in ("root cause", "evidence", "action")):
+        return None
+
+    def clean_line(line: str) -> str:
+        return line.strip().strip("-*").strip()
+
+    lines = [clean_line(line) for line in report.splitlines() if clean_line(line)]
+    summary = lines[0] if lines else "The local LLM generated an evidence-grounded RCA draft."
+
+    def first_matching(*needles: str) -> str:
+        for line in lines:
+            line_lower = line.lower()
+            if any(needle in line_lower for needle in needles):
+                if ":" in line:
+                    return line.split(":", 1)[1].strip() or line
+                return line
+        return "Not stated clearly by the local LLM response."
+
+    likely_root_cause = first_matching("likely root cause", "root cause")
+    supporting_evidence = first_matching("supporting evidence", "evidence")
+    rejected_alternatives = first_matching("rejected alternatives", "rejected")
+    next_actions = first_matching("next actions", "action")
+
+    return "\n".join(
+        [
+            "# RCA Report",
+            "",
+            "## Summary",
+            summary,
+            "",
+            "## Likely Root Cause",
+            likely_root_cause,
+            "",
+            "## Supporting Evidence",
+            f"- {supporting_evidence}",
+            "",
+            "## Rejected Alternatives",
+            f"- {rejected_alternatives}",
+            "",
+            "## Next Actions",
+            f"- {next_actions}",
+            "",
+            "## Raw Evidence References",
+            *[f"- {evidence_id}" for evidence_id in cited_ids],
+            "",
+        ]
+    )
+
+
 def _build_monitor_observation(state, filtered_events, log_summary, storage) -> str:
     """Build a structured observation string for LLM analysis."""
     import json
@@ -404,23 +468,45 @@ def _build_monitor_observation(state, filtered_events, log_summary, storage) -> 
     return "\n".join(parts)
 
 
-def _parse_args(argv: list[str] | None = None):
-    """Parse monitor CLI arguments, accepting an optional legacy monitor prefix."""
-    raw_args = list(argv if argv is not None else sys.argv[1:])
-    if raw_args and raw_args[0] == "monitor":
-        raw_args = raw_args[1:]
+def _parse_bench_args(raw_args: list[str]):
+    parser = argparse.ArgumentParser(prog="alecto bench", description="Benchmark a running llama.cpp-compatible server")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080")
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--prompt-set", default="rca")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--output", default=None)
+    args = parser.parse_args(raw_args)
+    args.mode = "bench"
+    return args
 
-    if raw_args and raw_args[0] == "bench":
-        parser = argparse.ArgumentParser(description="Benchmark a running llama.cpp-compatible server")
-        parser.add_argument("bench")
+
+def _parse_setup_args(mode: str, raw_args: list[str]):
+    if mode == "init":
+        parser = argparse.ArgumentParser(prog="alecto init", description="Create project-local Alecto config")
+        parser.add_argument("--force", action="store_true")
+        parser.add_argument("--model-path", default=None)
+        parser.add_argument("--llama-server", default="llama-server")
+        parser.add_argument("--gpu-profile", default="auto")
         parser.add_argument("--base-url", default="http://127.0.0.1:8080")
-        parser.add_argument("--profile", required=True)
-        parser.add_argument("--prompt-set", default="rca")
-        parser.add_argument("--runs", type=int, default=3)
-        parser.add_argument("--output", default=None)
-        args = parser.parse_args(["bench"] + raw_args[1:])
-        args.mode = "bench"
-        return args
+    elif mode == "doctor":
+        parser = argparse.ArgumentParser(prog="alecto doctor", description="Inspect local Alecto setup")
+    elif mode == "server":
+        parser = argparse.ArgumentParser(prog="alecto server", description="Launch a user-installed llama.cpp server")
+        parser.add_argument("--dry-run", action="store_true", help="Print the command without starting llama-server")
+        parser.add_argument("--llama-server", default=None, help="Path or command for llama-server")
+        parser.add_argument("--model", default=None, help="GGUF model path")
+        parser.add_argument("--gpu-profile", default=None, help="auto, intel-sycl, nvidia-cuda, amd-rocm, or cpu")
+        parser.add_argument("--base-url", default=None)
+    else:
+        raise ValueError(f"Unsupported setup mode: {mode}")
+
+    args = parser.parse_args(raw_args)
+    args.mode = mode
+    return args
+
+
+def _parse_monitor_args(raw_args: list[str]):
+    """Parse Alecto monitor arguments."""
 
     launch_remainder: list[str] | None = None
     if raw_args and raw_args[0] == "run":
@@ -431,7 +517,7 @@ def _parse_args(argv: list[str] | None = None):
         launch_remainder = raw_args[idx + 1:]
         raw_args = raw_args[:idx] + ["--launch", "__CMD__"]
 
-    parser = argparse.ArgumentParser(description="XPU_Agents monitor")
+    parser = argparse.ArgumentParser(prog="alecto monitor", description="Alecto process monitor")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--launch", nargs="+", help="Command to launch and monitor")
     group.add_argument("--pid", type=int, help="PID of an existing process to attach to")
@@ -446,7 +532,7 @@ def _parse_args(argv: list[str] | None = None):
     parser.add_argument("--expected-output", action="append", default=[])
     parser.add_argument("--allow-child-name", action="append", default=[])
     parser.add_argument("--allow-any-child", action="store_true")
-    parser.add_argument("--ntfy-topic", default="xpu-monitor")
+    parser.add_argument("--ntfy-topic", default="alecto-monitor")
     parser.add_argument("--ntfy-server", default="https://ntfy.sh")
     parser.add_argument("--reports-dir", default="reports")
     parser.add_argument("--model", "-m", default=None, help="Display label for the local model")
@@ -467,6 +553,34 @@ def _parse_args(argv: list[str] | None = None):
         args.launch = launch_remainder
     args.mode = "monitor"
     return args
+
+
+def _parse_args(argv: list[str] | None = None):
+    """Parse Alecto CLI arguments."""
+    raw_args = list(argv if argv is not None else sys.argv[1:])
+    if not raw_args or raw_args[0] in {"-h", "--help"}:
+        parser = argparse.ArgumentParser(
+            prog="alecto",
+            description="Alecto local monitoring, RCA, and llama.cpp helper",
+        )
+        parser.add_argument(
+            "command",
+            nargs="?",
+            choices=("init", "doctor", "server", "monitor", "bench", "run"),
+            help="Command to run. Use `alecto <command> --help` for command-specific options.",
+        )
+        parser.print_help()
+        raise SystemExit(0)
+
+    command = raw_args[0]
+    if command in {"init", "doctor", "server"}:
+        return _parse_setup_args(command, raw_args[1:])
+    if command == "bench":
+        return _parse_bench_args(raw_args[1:])
+    if command == "monitor":
+        return _parse_monitor_args(raw_args[1:])
+
+    return _parse_monitor_args(raw_args)
 
 
 def _deterministic_report_body(filtered_events, state, storage) -> str:
@@ -516,18 +630,18 @@ def _run_monitor(args) -> None:
     import logging
     import os
 
-    from src.audit import AuditWriter, EventCoalescer
-    from src.event_detector import EventType, Severity
-    from src.evidence import EvidenceWriter
-    from src.incidents import IncidentMemory
-    from src.investigator import Investigator
-    from src.monitor import ProcessMonitor
-    from src.runbooks import load_runbooks, match_runbooks
+    from alecto_agent.audit import AuditWriter, EventCoalescer
+    from alecto_agent.event_detector import EventType, Severity
+    from alecto_agent.evidence import EvidenceWriter
+    from alecto_agent.incidents import IncidentMemory
+    from alecto_agent.investigator import Investigator
+    from alecto_agent.monitor import ProcessMonitor
+    from alecto_agent.runbooks import load_runbooks, match_runbooks
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logger = logging.getLogger(__name__)
 
-    resolved_backend = (args.backend or os.environ.get("XPUAGENTS_BACKEND", "llamacpp")).lower()
+    resolved_backend = (args.backend or os.environ.get("ALECTO_BACKEND", "llamacpp")).lower()
     model = _build_monitor_model(backend=resolved_backend)
     if model is None:
         logger.warning("Running in deterministic mode (no local LLM analysis).")
@@ -597,7 +711,7 @@ def _run_monitor(args) -> None:
         backend_failure = None
         backend_ok = False
         if model is not None:
-            from src.models import check_backend_health
+            from alecto_agent.models import check_backend_health
 
             backend_ok, backend_msg = check_backend_health(resolved_backend)
             audit_rec.backend_ok = backend_ok
@@ -639,6 +753,17 @@ def _run_monitor(args) -> None:
                 "command": state.command,
                 "exit_code": state.exit_code,
                 "text": context_text,
+                "search_text": "\n".join(
+                    [
+                        state.command or "",
+                        backend_failure or "",
+                        *[str(event.get("message", "")) for event in event_data],
+                        *[str(line) for line in log_data.get("error_lines", [])],
+                        *[str(line) for line in log_data.get("warning_lines", [])],
+                        *[str(line) for line in log_data.get("tracebacks", [])],
+                        *[str(line) for line in log_data.get("keyword_hits", [])],
+                    ]
+                ),
                 "backend_failure": backend_failure or "",
             },
         )
@@ -685,8 +810,9 @@ def _run_monitor(args) -> None:
                 raw_response = _generate_rca_report_text(model, rca_observation)
                 audit_rec.llm_raw_response = raw_response
                 report_body, llm_notification = _parse_llm_output(raw_response)
-                if _llm_rca_report_is_valid(report_body, evidence_ids):
-                    report_markdown = report_body
+                normalized_report = _normalize_llm_rca_report(report_body, evidence_ids)
+                if normalized_report:
+                    report_markdown = normalized_report
                     notification_line = llm_notification or _extract_executive_summary(report_body) or deterministic_rca.summary
                     audit_rec.used_fallback = False
                     outcome["fallback_used"] = False
@@ -769,7 +895,7 @@ def _run_monitor(args) -> None:
         return
 
     try:
-        from src.dashboard import MonitorDashboard
+        from alecto_agent.dashboard import MonitorDashboard
 
         dash = MonitorDashboard(
             monitor=pm,
@@ -782,10 +908,107 @@ def _run_monitor(args) -> None:
         pm.run()
 
 
+def _run_init(args) -> None:
+    from alecto_agent.config import AlectoConfig, write_default_config
+
+    config = AlectoConfig(
+        model_path=args.model_path,
+        llama_server=args.llama_server,
+        gpu_profile=args.gpu_profile,
+        base_url=args.base_url,
+    )
+    path = write_default_config(config=config, force=args.force)
+    print(f"Alecto config written: {path}")
+
+
+def _run_doctor(args) -> None:
+    from alecto_agent.config import config_path, load_config
+    from alecto_agent.product import discover_models, llama_server_available, resolve_profile, select_model
+
+    config = load_config()
+    profile = resolve_profile(config.gpu_profile)
+    models = discover_models()
+    model = select_model(config)
+    server_ok = llama_server_available(config.llama_server)
+    cfg_path = config_path()
+
+    print("Alecto doctor")
+    print(f"- Config: {cfg_path if cfg_path.exists() else 'not found; defaults in use'}")
+    print(f"- GPU profile: {profile.name} ({profile.vendor})")
+    print(f"- Profile status: {profile.support_note}")
+    print(f"- Detection: {profile.detection}")
+    print(f"- llama-server: {config.llama_server} ({'found' if server_ok else 'not found'})")
+    print(f"- Base URL: {config.base_url}")
+    print(f"- Model: {model if model else 'not found'}")
+    print(f"- Discovered GGUF files: {len(models)}")
+
+    if model:
+        from alecto_agent.product import build_server_command
+
+        cmd, _ = build_server_command(config=config, profile=profile, model_path=model)
+        print("- Generated server command:")
+        print("  " + " ".join(cmd))
+
+
+def _run_server(args) -> None:
+    import subprocess
+    from dataclasses import replace
+    from pathlib import Path
+
+    from alecto_agent.config import load_config
+    from alecto_agent.product import build_server_command, llama_server_available, resolve_profile, select_model
+
+    config = load_config()
+    if args.llama_server:
+        config = replace(config, llama_server=args.llama_server)
+    if args.base_url:
+        config = replace(config, base_url=args.base_url)
+
+    profile = resolve_profile(args.gpu_profile or config.gpu_profile)
+    model = Path(args.model) if args.model else select_model(config)
+    if model is None:
+        raise SystemExit("No GGUF model found. Put one under ./models or set model_path in .alecto.toml.")
+    if not model.exists():
+        raise SystemExit(f"Model file not found: {model}")
+
+    cmd, env = build_server_command(config=config, profile=profile, model_path=model)
+    print(f"Alecto server profile: {profile.name} ({profile.support_note})")
+    print(" ".join(cmd))
+    if args.dry_run:
+        return
+    if not llama_server_available(cmd[0]):
+        raise SystemExit(
+            "llama-server executable not found: "
+            f"{cmd[0]}\n"
+            "Install/build llama.cpp's llama-server and put it on PATH, "
+            "or set `llama_server` in .alecto.toml, "
+            "or pass `alecto server --llama-server <path-to-llama-server.exe>`."
+        )
+    try:
+        raise SystemExit(subprocess.run(cmd, env=env, check=False).returncode)
+    except FileNotFoundError as exc:
+        raise SystemExit(
+            "llama-server executable not found: "
+            f"{cmd[0]}\n"
+            "Install/build llama.cpp's llama-server and put it on PATH, "
+            "or set `llama_server` in .alecto.toml, "
+            "or pass `alecto server --llama-server <path-to-llama-server.exe>`."
+        ) from exc
+
+
 def main() -> None:
     args = _parse_args()
-    if getattr(args, "mode", "monitor") == "bench":
-        from src.benchmark import run_benchmark
+    if args.mode == "init":
+        _run_init(args)
+        return
+    if args.mode == "doctor":
+        _run_doctor(args)
+        return
+    if args.mode == "server":
+        _run_server(args)
+        return
+    if args.mode == "bench":
+        from alecto_agent.benchmark import run_benchmark
 
         output_path, summary_path = run_benchmark(
             base_url=args.base_url,
@@ -802,3 +1025,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

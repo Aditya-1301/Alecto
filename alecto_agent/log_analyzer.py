@@ -1,7 +1,7 @@
 """Smart log file analysis for the process monitor.
 
-Balances tailing (short deltas → send everything) vs. parsing (long/repetitive
-logs → extract structured summary) so the LLM receives a concise, high-signal
+Balances tailing (short deltas â†’ send everything) vs. parsing (long/repetitive
+logs â†’ extract structured summary) so the LLM receives a concise, high-signal
 view of what happened since the last poll.
 """
 
@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# ── Thresholds ────────────────────────────────────────────────────────────────
+# â”€â”€ Thresholds â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 # If the delta since last poll is below this many lines, send it in full.
 SHORT_LOG_THRESHOLD = 500
@@ -19,7 +19,7 @@ SHORT_LOG_THRESHOLD = 500
 # Context lines around ERROR/WARNING hits.
 CONTEXT_LINES = 2
 
-# ── Regex patterns ────────────────────────────────────────────────────────────
+# â”€â”€ Regex patterns â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _LEVEL_RE = re.compile(
     r"\b(ERROR|CRITICAL|FATAL|EXCEPTION|FAIL(?:ED)?|WARN(?:ING)?)\b",
@@ -66,7 +66,7 @@ _PROGRESS_OF_RE = re.compile(
 _EXIT_CODE_RE = re.compile(r"exit\s*(?:code|status)[:\s]*(?P<code>-?\d+)", re.IGNORECASE)
 
 
-# ── Data structures ───────────────────────────────────────────────────────────
+# â”€â”€ Data structures â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @dataclass
 class ProgressInfo:
@@ -99,7 +99,7 @@ class LogSummary:
     test_failures: int = 0
     test_skipped: int = 0
 
-    # Numeric metrics (name → last value)
+    # Numeric metrics (name â†’ last value)
     metrics: dict[str, float] = field(default_factory=dict)
 
     # Progress
@@ -158,7 +158,7 @@ class LogSummary:
         return "\n".join(parts)
 
 
-# ── Analyzer ──────────────────────────────────────────────────────────────────
+# â”€â”€ Analyzer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class LogAnalyzer:
     """Stateful log analyzer that tracks file position between polls.
@@ -190,7 +190,7 @@ class LogAnalyzer:
             all_lines.extend(self._read_delta(path))
         return self._analyze(all_lines)
 
-    # ── File reading ──────────────────────────────────────────────────────
+    # â”€â”€ File reading â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _read_delta(self, path: Path) -> list[str]:
         """Read new lines from *path* since last call."""
@@ -218,7 +218,7 @@ class LogAnalyzer:
             pass
         return lines
 
-    # ── Core analysis ─────────────────────────────────────────────────────
+    # â”€â”€ Core analysis â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _analyze(self, lines: list[str]) -> LogSummary:
         summary = LogSummary(total_lines=len(lines))
@@ -345,3 +345,4 @@ class LogAnalyzer:
                 if kw in lower:
                     summary.keyword_hits.append(line.rstrip())
                     break  # one hit per line is enough
+

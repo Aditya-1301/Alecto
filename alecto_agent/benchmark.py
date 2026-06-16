@@ -13,7 +13,7 @@ from typing import Any
 import psutil
 import requests
 
-from src.investigator import RCAReport
+from alecto_agent.investigator import RCAReport
 
 
 BUILTIN_PROMPTS = {
@@ -220,3 +220,4 @@ def render_benchmark_summary(measurements: list[BenchmarkMeasurement]) -> str:
     lines.append("")
     lines.append("This benchmark records observed RCA-workload behavior only; it does not assume a cache or quantization setting is beneficial.")
     return "\n".join(lines)
+

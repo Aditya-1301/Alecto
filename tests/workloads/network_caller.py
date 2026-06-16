@@ -23,7 +23,7 @@ failed = 0
 
 for url, label in ENDPOINTS:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "xpu-agents-test/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "alecto-agent-test/1.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = resp.read(2048).decode("utf-8", errors="replace")
             status = resp.status

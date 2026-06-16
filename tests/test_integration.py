@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from src.models import check_backend_health, get_model, LLAMA_CPP_BASE
+from alecto_agent.models import check_backend_health, get_model, LLAMA_CPP_BASE
 
 
 def _llamacpp_reachable() -> bool:
@@ -59,7 +59,7 @@ def test_monitor_cli_deterministic_launch(tmp_path):
     cmd = [
         sys.executable,
         "-m",
-        "src.agent_core",
+        "alecto_agent.cli",
         "monitor",
         "--backend",
         "none",
@@ -94,7 +94,7 @@ def test_monitor_cli_deterministic_launch(tmp_path):
 
 
 @pytest.mark.integration
-def test_xpu_monitor_separator_launch_deterministic(tmp_path):
+def test_alecto_separator_launch_deterministic(tmp_path):
     project_root = Path(__file__).resolve().parent.parent
     reports_dir = tmp_path / "reports"
     workload = project_root / "tests" / "workloads" / "flaky_tests.py"
@@ -102,7 +102,7 @@ def test_xpu_monitor_separator_launch_deterministic(tmp_path):
     cmd = [
         sys.executable,
         "-m",
-        "src.agent_core",
+        "alecto_agent.cli",
         "--backend",
         "none",
         "--reports-dir",
@@ -129,3 +129,4 @@ def test_xpu_monitor_separator_launch_deterministic(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert list(reports_dir.rglob("rca_report.md"))
     assert list(reports_dir.rglob("evidence.jsonl"))
+

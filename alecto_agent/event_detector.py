@@ -12,15 +12,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from src.monitor import MonitorState
-    from src.log_analyzer import LogSummary
-    from src.storage_monitor import StorageState
+    from alecto_agent.monitor import MonitorState
+    from alecto_agent.log_analyzer import LogSummary
+    from alecto_agent.storage_monitor import StorageState
 
 
-# ── Severity & Event Types ────────────────────────────────────────────────────
+# â”€â”€ Severity & Event Types â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class Severity(enum.IntEnum):
-    """Notification severity — higher value = more urgent."""
+    """Notification severity â€” higher value = more urgent."""
     INFO = 0       # Routine (logged, no notification)
     SUCCESS = 1    # Clean completion
     PARTIAL = 2    # Completed with issues
@@ -73,7 +73,7 @@ class Event:
     details: dict = field(default_factory=dict)
 
 
-# ── Detector ──────────────────────────────────────────────────────────────────
+# â”€â”€ Detector â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 # Number of consecutive polls showing monotonic RSS growth to flag a leak.
 _MEMORY_LEAK_POLLS = 5
@@ -108,7 +108,7 @@ class EventDetector:
         self._seen_log_errors = 0
         self._seen_test_failures = 0
 
-    # ── Public API ────────────────────────────────────────────────────────
+    # â”€â”€ Public API â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def detect(
         self,
@@ -136,7 +136,7 @@ class EventDetector:
 
         return events
 
-    # ── Private checks ────────────────────────────────────────────────────
+    # â”€â”€ Private checks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _check_process_exit(
         self,
@@ -312,7 +312,7 @@ class EventDetector:
                     details={"rate": storage.write_rate_bytes_s, "avg_rate": avg},
                 ))
 
-    # ── Helpers ────────────────────────────────────────────────────────────
+    # â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def _find_missing_outputs(self, state: "MonitorState") -> list[str]:
         if not self.expected_outputs or not state.process_exited:
@@ -332,3 +332,4 @@ class EventDetector:
         if missing:
             parts.append(f"  Missing output(s): {', '.join(missing)}")
         return " ".join(parts) if len(parts) == 2 else "\n".join(parts)
+

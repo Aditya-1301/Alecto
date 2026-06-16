@@ -6,8 +6,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.evidence import EvidenceRecord
-from src.runbooks import Runbook
+from alecto_agent.evidence import EvidenceRecord
+from alecto_agent.runbooks import Runbook
 
 
 @dataclass
@@ -174,3 +174,4 @@ class Investigator:
             raw_evidence_refs=evidence_refs,
             root_cause_label=label,
         )
+

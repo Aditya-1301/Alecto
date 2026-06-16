@@ -1,4 +1,4 @@
-"""XPU_Agents -- Live monitoring dashboard (Rich TUI).
+"""Alecto -- Live monitoring dashboard (Rich TUI).
 
 Wraps a ``ProcessMonitor`` and renders a continuously-updating terminal
 display showing process metrics, detected events, and agent activity.
@@ -21,8 +21,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from src.event_detector import Event, Severity
-from src.monitor import MonitorState, ProcessMonitor
+from alecto_agent.event_detector import Event, Severity
+from alecto_agent.monitor import MonitorState, ProcessMonitor
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ class DashboardState:
     backend_ok: bool = True
     restarts: int = 0
 
-    # Process output (launch mode) — buffered, rendered in panel
+    # Process output (launch mode) Ã¢â‚¬â€ buffered, rendered in panel
     output_lines: list[str] = field(default_factory=list)
     output_line_count: int = 0
 
@@ -103,7 +103,7 @@ class MonitorDashboard:
             console=self.console,
             refresh_per_second=2,
             # screen=False lets stdout/stderr lines printed above the live area
-            # stay in the terminal scroll buffer — the user can scroll back freely.
+            # stay in the terminal scroll buffer Ã¢â‚¬â€ the user can scroll back freely.
             screen=False,
         ) as self._live:
             self.monitor.run()
@@ -124,7 +124,7 @@ class MonitorDashboard:
             self.ds.state = state
             self.ds.log_summary = log_summary
             self.ds.storage = storage
-            # Buffer stdout/stderr into output_lines — rendered in the output
+            # Buffer stdout/stderr into output_lines Ã¢â‚¬â€ rendered in the output
             # panel below the status panels.  Never call console.print() here:
             # doing so inside a Rich Live context triggers a stop/restart cycle
             # per line, causing the panels to be re-rendered and fragmented.
@@ -211,7 +211,7 @@ class MonitorDashboard:
             f"Uptime: {uptime}   "
             f"Interval: {self.ds.interval_s:g}s"
         )
-        return Panel(content, title="[bold blue]XPU Monitor[/]", border_style="blue")
+        return Panel(content, title="[bold blue]alecto monitor[/]", border_style="blue")
 
     def _metrics_panel(self) -> Panel:
         st = self.ds.state
@@ -243,7 +243,7 @@ class MonitorDashboard:
     def _output_panel(self) -> Panel:
         if not self.ds.output_lines:
             return Panel(
-                "  (no output captured — only available in --launch mode)",
+                "  (no output captured Ã¢â‚¬â€ only available in --launch mode)",
                 title=f"Process Output",
                 border_style="dim",
             )
@@ -324,6 +324,8 @@ class MonitorDashboard:
         )
         # Print all captured output so the user can scroll back through it.
         if self.ds.output_lines:
-            self.console.print(f"\n[bold dim]── Process output ({self.ds.output_line_count} lines) ──[/]")
+            self.console.print(f"\n[bold dim]Ã¢â€â‚¬Ã¢â€â‚¬ Process output ({self.ds.output_line_count} lines) Ã¢â€â‚¬Ã¢â€â‚¬[/]")
             for line in self.ds.output_lines:
                 self.console.print(f"  {line}", highlight=False, markup=False)
+
+

@@ -104,6 +104,9 @@ class IncidentMemory:
         command: str = "",
         limit: int = 3,
     ) -> list[Incident]:
+        if not root_cause_label:
+            return []
+
         event_types = {str(e.get("event_type", "")) for e in events}
         with self._connect() as conn:
             rows = conn.execute(
@@ -122,8 +125,7 @@ class IncidentMemory:
                 matches.append(Incident(run_id, fp, label, summary, report_path, profile, created_at))
             elif root_cause_label and root_cause_label == label:
                 matches.append(Incident(run_id, fp, label, summary, report_path, profile, created_at))
-            elif event_types and not root_cause_label:
-                matches.append(Incident(run_id, fp, label, summary, report_path, profile, created_at))
             if len(matches) >= limit:
                 break
         return matches[:limit]
+

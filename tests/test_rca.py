@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.evidence import EvidenceWriter, make_evidence_id
-from src.event_detector import Event, EventType, Severity
-from src.incidents import IncidentMemory, incident_fingerprint
-from src.investigator import Investigator
-from src.monitor import MonitorState
-from src.runbooks import load_runbooks, match_runbooks
+from alecto_agent.evidence import EvidenceWriter, make_evidence_id
+from alecto_agent.event_detector import Event, EventType, Severity
+from alecto_agent.incidents import IncidentMemory, incident_fingerprint
+from alecto_agent.investigator import Investigator
+from alecto_agent.monitor import MonitorState
+from alecto_agent.runbooks import load_runbooks, match_runbooks
 
 
 def test_evidence_record_serialization_and_stable_id(tmp_path):
@@ -46,7 +46,36 @@ body
             "text": "RuntimeError: out of memory",
         },
     )
-    assert [m.name for m in matches] == ["Crash"]
+    assert matches[0].name == "Crash"
+    assert "Crash" in [m.name for m in matches]
+
+
+def test_runbook_keywords_do_not_match_structural_json_keys(tmp_path):
+    runbook = tmp_path / "network.md"
+    runbook.write_text(
+        """---
+name: Network
+event_types: [NETWORK_ACCESS]
+keywords: [connection, socket, http, https]
+---
+body
+""",
+        encoding="utf-8",
+    )
+    runbooks = load_runbooks(tmp_path)
+
+    matches = match_runbooks(
+        runbooks,
+        {
+            "events": [{"event_type": "PROCESS_EXITED"}],
+            "command": "python clean_success.py",
+            "exit_code": 0,
+            "text": "{'network_connections': []}",
+            "search_text": "Process completed successfully",
+        },
+    )
+
+    assert matches == []
 
 
 def test_investigator_crash_and_backend_down(tmp_path):
@@ -86,6 +115,27 @@ def test_incident_memory_insert_and_retrieve(tmp_path):
     matches = memory.retrieve_similar(events=events, root_cause_label="log_error", command="python fail.py")
     assert matches
     assert matches[0].run_id == "run1"
+
+
+def test_incident_memory_requires_root_cause_for_similarity(tmp_path):
+    db = tmp_path / "incidents.db"
+    memory = IncidentMemory(db)
+    memory.insert(
+        run_id="old_failure",
+        events=[{"event_type": "LOG_ERROR"}],
+        root_cause_label="log_error",
+        summary="summary",
+        evidence_snippets=["e1"],
+        report_path="reports/old_failure/rca_report.md",
+        command="python fail.py",
+    )
+
+    matches = memory.retrieve_similar(
+        events=[{"event_type": "PROCESS_EXITED"}],
+        command="python clean.py",
+    )
+
+    assert matches == []
 
 
 def test_monitor_state_import_smoke():

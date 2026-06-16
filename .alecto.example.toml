@@ -1,0 +1,8 @@
+[alecto]
+model_path = ""
+llama_server = "llama-server"
+gpu_profile = "auto"
+base_url = "http://127.0.0.1:8080"
+reports_dir = "reports"
+logs_dir = "logs"
+data_dir = "data"

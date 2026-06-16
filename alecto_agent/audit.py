@@ -1,7 +1,7 @@
 """End-to-end audit trail for the process monitor.
 
 Writes one JSONL record per event cycle containing:
-- correlation_id: unique UUID linking poll → events → LLM prompt → tool outputs → ntfy response
+- correlation_id: unique UUID linking poll â†’ events â†’ LLM prompt â†’ tool outputs â†’ ntfy response
 - state_hash: SHA-256 of the serialised MonitorState snapshot
 - full MonitorState snapshot (JSON-serialisable subset)
 - detected events with severity and type
@@ -176,7 +176,7 @@ class EventCoalescer:
 
     def __init__(self, window_s: float = 30.0):
         self._window_s = window_s
-        # Key: (event_type_value, severity_name) → last-forwarded timestamp
+        # Key: (event_type_value, severity_name) â†’ last-forwarded timestamp
         self._last_forwarded: dict[tuple[str, str], float] = {}
         # Buffered events waiting for window expiry
         self._buffer: list = []
@@ -213,3 +213,4 @@ class EventCoalescer:
                 coalesced = True
 
         return passed, coalesced
+
